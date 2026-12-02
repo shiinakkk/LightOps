@@ -1,0 +1,87 @@
+from __future__ import annotations
+
+import pytest
+import torch
+
+import lightops
+from lightops.common.contract import TensorSpec, validate_tensor
+from lightops.common.workspace import Workspace
+from tests.conftest import assert_cuda_graph_safe, available_backends_for
+
+
+def test_registry_and_policy_resolution() -> None:
+    registered = lightops.list_kernels()
+    assert "silu_and_mul_fp8_quant" in registered
+    assert {"cuda", "triton", "reference"}.issubset(set(registered["silu_and_mul_fp8_quant"]))
+
+    entry = lightops.resolve_backend("silu_and_mul_fp8_quant", backend="reference")
+    assert entry.backend == "reference"
+    assert entry.graph_safe is True
+
+
+def test_workspace_slice_and_overflow(device: torch.device) -> None:
+    ws = Workspace.allocate(4096, device=device)
+    t1 = ws.slice((16, 16), torch.float32)
+    t2 = ws.slice((32,), torch.bfloat16)
+    assert t1.shape == (16, 16)
+    assert t2.shape == (32,)
+    assert t1.data_ptr() % 256 == 0
+    assert t2.data_ptr() % 256 == 0
+
+    ws.reset()
+    with pytest.raises(RuntimeError, match="Workspace overflow"):
+        ws.slice((2048,), torch.float32)
+
+
+def test_tensor_contract_validation(device: torch.device) -> None:
+    spec = TensorSpec(name="x", ndim=2, dtypes=(torch.bfloat16,), last_dim_multiple=128)
+    ok = torch.empty((4, 256), dtype=torch.bfloat16, device=device)
+    validate_tensor(ok, spec, force=True)
+
+    bad = torch.empty((4, 100), dtype=torch.bfloat16, device=device)
+    with pytest.raises(ValueError, match="not divisible by 128"):
+        validate_tensor(bad, spec, force=True)
+
+
+@pytest.mark.parametrize("M,D", [(1, 256), (17, 1024), (64, 2304)])
+def test_silu_and_mul_fp8_quant_all_backends(
+    device: torch.device, M: int, D: int
+) -> None:
+    gate_up = torch.randn((M, 2 * D), dtype=torch.bfloat16, device=device)
+    ref_fp8, ref_scale = lightops.ops.silu_and_mul_fp8_quant(gate_up, backend="reference")
+    ref_deq = (ref_fp8.float().view(M, D // 128, 128) * ref_scale.unsqueeze(-1)).view(M, D)
+
+    for backend in available_backends_for("silu_and_mul_fp8_quant"):
+        out_fp8, out_scale = lightops.ops.silu_and_mul_fp8_quant(gate_up, backend=backend)
+        assert out_fp8.shape == (M, D)
+        assert out_fp8.dtype == torch.float8_e4m3fn
+        assert out_scale.shape == (M, D // 128)
+        assert out_scale.dtype == torch.float32
+
+        act_deq = (out_fp8.float().view(M, D // 128, 128) * out_scale.unsqueeze(-1)).view(M, D)
+        torch.testing.assert_close(act_deq, ref_deq, rtol=1e-2, atol=1e-2)
+
+        if device.type == "cuda":
+            buf_fp8 = torch.empty_like(out_fp8)
+            buf_scale = torch.empty_like(out_scale)
+            assert_cuda_graph_safe(
+                lambda: lightops.ops.silu_and_mul_fp8_quant(
+                    gate_up, out_fp8=buf_fp8, out_scale=buf_scale, backend=backend
+                )
+            )
+
+
+def test_shadow_verify_mode(monkeypatch: pytest.MonkeyPatch, device: torch.device) -> None:
+    monkeypatch.setenv("LIGHTOPS_VERIFY_REF", "1")
+    gate_up = torch.randn((8, 512), dtype=torch.bfloat16, device=device)
+    out_fp8, out_scale = lightops.ops.silu_and_mul_fp8_quant(gate_up)
+    assert out_fp8.shape == (8, 256)
+    assert out_scale.shape == (8, 2)
+
+
+def test_rms_norm_reference(device: torch.device) -> None:
+    x = torch.randn((4, 128), dtype=torch.bfloat16, device=device)
+    w = torch.ones((128,), dtype=torch.bfloat16, device=device)
+    y = lightops.ops.rms_norm(x, w, backend="reference")
+    assert y.shape == x.shape
+    assert y.dtype == x.dtype

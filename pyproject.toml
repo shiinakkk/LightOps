@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68", "wheel", "cmake>=3.26", "ninja"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lightops"
+version = "0.1.0"
+description = "Pure, self-contained multi-backend (CUDA / TileLang / Triton) LLM inference operator library for SM100 (Blackwell)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.5",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+triton = ["triton>=3.1"]
+tilelang = ["tilelang"]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["lightops*"]
+
+[tool.setuptools.package-data]
+"lightops.dispatch" = ["configs/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v --tb=short"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
