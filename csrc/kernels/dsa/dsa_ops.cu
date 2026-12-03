@@ -1,4 +1,5 @@
 #include "lightops/common.h"
+#include "lightops/topk.cuh"
 #include "lightops/warp_reduce.cuh"
 
 #include <cuda_bf16.h>
@@ -109,28 +110,72 @@ __global__ void dsa_indexer_mqa_logits_kernel(
     }
 }
 
-// Map selected logical token indices [B, topk] -> physical KV slot indices [B, topk] (-1 if out of bounds)
-__global__ void dsa_map_topk_to_slots_kernel(
-    const int64_t* __restrict__ logical_idx,  // [B, topk]
+// Fused Native CUDA Radix-Select Top-K + Physical Slot Mapping (replaces torch.topk!)
+// Uses shared `block_radix_select_threshold_512` from lightops/topk.cuh.
+// 1 block of 512 threads per sequence row; 0 global scratch, 100% CUDA Graph safe!
+__global__ void dsa_radix_topk_to_slots_kernel(
+    const float* __restrict__ scores,         // [B, max_seq_len]
     const int32_t* __restrict__ block_table,  // [B, max_pages]
     const int32_t* __restrict__ seq_lens,     // [B]
     int32_t* __restrict__ physical_slots,     // [B, topk]
+    int64_t max_seq_len,
     int64_t topk,
     int64_t max_pages,
     int64_t page_size
 ) {
-    const int b = blockIdx.y;
-    const int64_t j = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (j >= topk) return;
-
-    const int64_t t = logical_idx[static_cast<int64_t>(b) * topk + j];
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;  // 0..511
     const int32_t seq_len = seq_lens[b];
-    if (t < 0 || t >= seq_len) {
-        physical_slots[static_cast<int64_t>(b) * topk + j] = -1;
+    const int32_t* bt = block_table + static_cast<int64_t>(b) * max_pages;
+    int32_t* out_row = physical_slots + static_cast<int64_t>(b) * topk;
+
+    // Fast path: when seq_len <= topk, every token is selected directly (zero radix passes!)
+    if (seq_len <= topk) {
+        for (int64_t j = tid; j < topk; j += 512) {
+            if (j < seq_len) {
+                int32_t page = bt[j / page_size];
+                out_row[j] = page * static_cast<int32_t>(page_size) + static_cast<int32_t>(j % page_size);
+            } else {
+                out_row[j] = -1;
+            }
+        }
         return;
     }
-    const int32_t page = block_table[static_cast<int64_t>(b) * max_pages + (t / page_size)];
-    physical_slots[static_cast<int64_t>(b) * topk + j] = page * static_cast<int32_t>(page_size) + static_cast<int32_t>(t % page_size);
+
+    __shared__ uint32_t s_hist[2048];
+    __shared__ int s_out_cnt;
+    __shared__ int s_tie_cnt;
+
+    const float* score_row = scores + static_cast<int64_t>(b) * max_seq_len;
+    uint32_t threshold_key = 0u;
+    int tie_budget = 0;
+    block_radix_select_threshold_512(score_row, seq_len, static_cast<int>(topk), s_hist, threshold_key, tie_budget);
+
+    if (tid == 0) {
+        s_out_cnt = 0;
+        s_tie_cnt = 0;
+    }
+    __syncthreads();
+
+    // Emit physical KV slots for all elements > threshold_key, plus up to tie_budget equal elements
+    for (int t = tid; t < seq_len; t += 512) {
+        uint32_t key = fp32_to_ordered_u32(score_row[t]);
+        bool take = false;
+        if (key > threshold_key) {
+            take = true;
+        } else if (key == threshold_key) {
+            if (atomicAdd(&s_tie_cnt, 1) < tie_budget) {
+                take = true;
+            }
+        }
+        if (take) {
+            int pos = atomicAdd(&s_out_cnt, 1);
+            if (pos < topk) {
+                int32_t page = bt[t / page_size];
+                out_row[pos] = page * static_cast<int32_t>(page_size) + static_cast<int32_t>(t % page_size);
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -320,31 +365,32 @@ void dsa_indexer_mqa_logits_cuda(
     LIGHTOPS_CUDA_CHECK(cudaGetLastError());
 }
 
-void dsa_map_topk_to_slots_cuda(
-    const torch::Tensor& logical_idx,
+void dsa_radix_topk_to_slots_cuda(
+    const torch::Tensor& scores,
     const torch::Tensor& block_table,
     const torch::Tensor& seq_lens,
     torch::Tensor& physical_slots,
     int64_t page_size
 ) {
-    LIGHTOPS_CHECK_INPUT(logical_idx);
+    LIGHTOPS_CHECK_INPUT(scores);
     LIGHTOPS_CHECK_INPUT(block_table);
     LIGHTOPS_CHECK_INPUT(seq_lens);
     LIGHTOPS_CHECK_INPUT(physical_slots);
 
-    const int64_t B = logical_idx.size(0);
-    const int64_t topk = logical_idx.size(1);
+    const int64_t B = scores.size(0);
+    const int64_t max_seq_len = scores.size(1);
+    const int64_t topk = physical_slots.size(1);
     const int64_t max_pages = block_table.size(1);
     if (B == 0 || topk == 0) return;
 
-    dim3 block(256);
-    dim3 grid(static_cast<unsigned int>((topk + 255) / 256), static_cast<unsigned int>(B));
-    dsa_map_topk_to_slots_kernel<<<grid, block, 0, get_current_cuda_stream()>>>(
-        logical_idx.data_ptr<int64_t>(),
+    dim3 grid(static_cast<unsigned int>(B));
+    dim3 block(512);
+    dsa_radix_topk_to_slots_kernel<<<grid, block, 0, get_current_cuda_stream()>>>(
+        scores.data_ptr<float>(),
         block_table.data_ptr<int32_t>(),
         seq_lens.data_ptr<int32_t>(),
         physical_slots.data_ptr<int32_t>(),
-        topk, max_pages, page_size
+        max_seq_len, topk, max_pages, page_size
     );
     LIGHTOPS_CUDA_CHECK(cudaGetLastError());
 }

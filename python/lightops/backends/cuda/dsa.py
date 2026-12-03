@@ -46,13 +46,10 @@ def dsa_indexer_topk_cuda(
         q_idx, k_cache, weights, block_table, seq_lens, scores
     )
 
-    k_eff = min(topk, max_seq_len)
-    logical_idx = torch.topk(scores, k=k_eff, dim=-1).indices
-
     if out_slots is None:
         out_slots = torch.empty((b_sz, topk), dtype=torch.int32, device=q_idx.device)
-    torch.ops._lightops_C.dsa_map_topk_to_slots(
-        logical_idx, block_table, seq_lens, out_slots, int(page_size)
+    torch.ops._lightops_C.dsa_radix_topk_to_slots(
+        scores, block_table, seq_lens, out_slots, int(page_size)
     )
     return out_slots
 

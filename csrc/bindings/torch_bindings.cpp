@@ -113,8 +113,8 @@ void dsa_indexer_mqa_logits_cuda(
     const torch::Tensor& seq_lens,
     torch::Tensor& scores
 );
-void dsa_map_topk_to_slots_cuda(
-    const torch::Tensor& logical_idx,
+void dsa_radix_topk_to_slots_cuda(
+    const torch::Tensor& scores,
     const torch::Tensor& block_table,
     const torch::Tensor& seq_lens,
     torch::Tensor& physical_slots,
@@ -128,6 +128,17 @@ void dsa_sparse_mla_decode_cuda(
     torch::Tensor& lse_partial,
     torch::Tensor& out,
     double sm_scale
+);
+#endif
+#ifdef LIGHTOPS_HAS_moe
+void moe_topk_route_cuda(
+    const torch::Tensor& router_logits,
+    c10::optional<torch::Tensor> bias,
+    torch::Tensor& topk_weights,
+    torch::Tensor& topk_ids,
+    int64_t topk,
+    double routed_scaling_factor,
+    bool renormalize
 );
 #endif
 
@@ -152,8 +163,11 @@ TORCH_LIBRARY(_lightops_C, m) {
 #endif
 #ifdef LIGHTOPS_HAS_dsa
     m.def("dsa_indexer_mqa_logits(Tensor q_idx, Tensor k_cache, Tensor weights, Tensor block_table, Tensor seq_lens, Tensor(a!) scores) -> ()");
-    m.def("dsa_map_topk_to_slots(Tensor logical_idx, Tensor block_table, Tensor seq_lens, Tensor(a!) physical_slots, int page_size) -> ()");
+    m.def("dsa_radix_topk_to_slots(Tensor scores, Tensor block_table, Tensor seq_lens, Tensor(a!) physical_slots, int page_size) -> ()");
     m.def("dsa_sparse_mla_decode(Tensor q_absorbed, Tensor kv_cache, Tensor topk_indices, Tensor(a!) o_partial, Tensor(b!) lse_partial, Tensor(c!) out, float sm_scale) -> ()");
+#endif
+#ifdef LIGHTOPS_HAS_moe
+    m.def("moe_topk_route(Tensor router_logits, Tensor? bias, Tensor(a!) topk_weights, Tensor(b!) topk_ids, int topk, float routed_scaling_factor, bool renormalize) -> ()");
 #endif
 }
 
@@ -176,8 +190,11 @@ TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
 #endif
 #ifdef LIGHTOPS_HAS_dsa
     m.impl("dsa_indexer_mqa_logits", &lightops::dsa_indexer_mqa_logits_cuda);
-    m.impl("dsa_map_topk_to_slots", &lightops::dsa_map_topk_to_slots_cuda);
+    m.impl("dsa_radix_topk_to_slots", &lightops::dsa_radix_topk_to_slots_cuda);
     m.impl("dsa_sparse_mla_decode", &lightops::dsa_sparse_mla_decode_cuda);
+#endif
+#ifdef LIGHTOPS_HAS_moe
+    m.impl("moe_topk_route", &lightops::moe_topk_route_cuda);
 #endif
 }
 

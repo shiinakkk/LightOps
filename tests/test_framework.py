@@ -255,3 +255,16 @@ def test_dsa_indexer_and_sparse_mla_reference() -> None:
     out_pre = lightops.ops.dsa_sparse_mla_prefill(q_abs, kv_mla, slots, backend="reference")
     assert out_dec.shape == (b, h_mla, d_mla) and out_dec.dtype == torch.bfloat16
     assert torch.equal(out_dec, out_pre)
+
+
+def test_moe_topk_route_reference() -> None:
+    torch.manual_seed(4)
+    m, e, topk = 6, 288, 8
+    logits = torch.randn(m, e, dtype=torch.bfloat16)
+    bias = torch.randn(e, dtype=torch.float32) * 0.1
+    w, ids = lightops.ops.moe_topk_route(
+        logits, bias=bias, topk=topk, routed_scaling_factor=2.5, backend="reference"
+    )
+    assert w.shape == (m, topk) and w.dtype == torch.float32
+    assert ids.shape == (m, topk) and ids.dtype == torch.int32
+    assert torch.allclose(w.sum(dim=-1), torch.full((m,), 2.5), atol=1e-5)

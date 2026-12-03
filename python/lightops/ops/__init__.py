@@ -17,6 +17,7 @@ from lightops.ops.gemm import (
 )
 from lightops.ops.isa import OpISASpec, find_fused_op, get_isa, list_isa, register_isa
 from lightops.ops.kda import causal_conv1d_update, kda_chunk_prefill, kda_recurrent_decode
+from lightops.ops.moe import moe_topk_route
 from lightops.ops.norm_residual import (
     mhc4_post_expand,
     mhc4_pre_norm_fp8_quant,
@@ -46,6 +47,7 @@ __all__ = [
     "list_isa",
     "mhc4_post_expand",
     "mhc4_pre_norm_fp8_quant",
+    "moe_topk_route",
     "register_fusion_rule",
     "register_isa",
     "rms_norm",

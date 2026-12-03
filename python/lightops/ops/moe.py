@@ -1,5 +1,10 @@
 """MoE routing, permutation, and unpermutation interfaces (288 routed + 1 shared, top-8)."""
 
+from __future__ import annotations
+
+import torch
+
+from lightops.dispatch.router import dispatch
 from lightops.ops.isa import OpISASpec, register_isa
 
 register_isa(
@@ -26,3 +31,33 @@ register_isa(
         ),
     )
 )
+
+
+def moe_topk_route(
+    router_logits: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    topk: int = 8,
+    routed_scaling_factor: float = 2.5,
+    renormalize: bool = True,
+    topk_weights: torch.Tensor | None = None,
+    topk_ids: torch.Tensor | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """GLM-5.3-Flash sigmoid + noaux_tc bias MoE Top-K router."""
+    dtype_tag = "fp32" if router_logits.dtype == torch.float32 else "bf16"
+    return dispatch(
+        "moe_topk_route",
+        router_logits,
+        bias=bias,
+        topk=topk,
+        routed_scaling_factor=routed_scaling_factor,
+        renormalize=renormalize,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        phase=phase,
+        dtype=dtype_tag,
+        num_tokens=router_logits.shape[0],
+        backend=backend,
+    )
