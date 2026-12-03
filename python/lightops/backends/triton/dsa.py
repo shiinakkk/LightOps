@@ -208,15 +208,93 @@ def dsa_sparse_mla_decode_triton(
     return out
 
 
+if _HAS_TRITON:
+
+    @triton.jit
+    def _dsa_sparse_mla_prefill_d4_kernel(
+        q_ptr,           # [T, H, 512] bf16
+        kv_ptr,          # [num_slots, 512] bf16
+        topk_ptr,        # [T, topk] int32 (-1 = masked)
+        out_ptr,         # [T, H, 512] bf16
+        topk,
+        sm_scale_log2,
+        H: tl.constexpr,
+        BKV: tl.constexpr,
+    ):
+        """1-stage zero-SplitK 4x128-split Tensor Core Sparse MLA Prefill.
+
+        Splits D=512 into 4x128 contiguous chunks with pre-scaled Q and exp2 online
+        softmax to maximize SM occupancy and L2 gather throughput on Blackwell B300.
+        """
+        pid_t = tl.program_id(0)
+        offs_h = tl.arange(0, H)
+        offs_d = tl.max_contiguous(tl.multiple_of(tl.arange(0, 128), 128), 128)
+        D: tl.constexpr = 512
+
+        q_base = q_ptr + (pid_t * H + offs_h[:, None]) * D
+        q0 = (tl.load(q_base + offs_d[None, :]).to(tl.float32) * sm_scale_log2).to(tl.bfloat16)
+        q1 = (tl.load(q_base + 128 + offs_d[None, :]).to(tl.float32) * sm_scale_log2).to(tl.bfloat16)
+        q2 = (tl.load(q_base + 256 + offs_d[None, :]).to(tl.float32) * sm_scale_log2).to(tl.bfloat16)
+        q3 = (tl.load(q_base + 384 + offs_d[None, :]).to(tl.float32) * sm_scale_log2).to(tl.bfloat16)
+
+        m_i = tl.full((H,), -1e38, dtype=tl.float32)
+        l_i = tl.zeros((H,), dtype=tl.float32)
+        a0 = tl.zeros((H, 128), dtype=tl.float32)
+        a1 = tl.zeros((H, 128), dtype=tl.float32)
+        a2 = tl.zeros((H, 128), dtype=tl.float32)
+        a3 = tl.zeros((H, 128), dtype=tl.float32)
+
+        offs_kv = tl.arange(0, BKV)
+        for j0 in range(0, topk, BKV):
+            j_idx = j0 + offs_kv
+            j_in = j_idx < topk
+            slots = tl.load(topk_ptr + pid_t * topk + j_idx, mask=j_in, other=-1)
+            valid = j_in & (slots >= 0)
+            safe_slots = tl.where(valid, slots, 0)
+            base = safe_slots[:, None].to(tl.int64) * D
+
+            k0 = tl.load(kv_ptr + base + offs_d[None, :])
+            k1 = tl.load(kv_ptr + base + 128 + offs_d[None, :])
+            k2 = tl.load(kv_ptr + base + 256 + offs_d[None, :])
+            k3 = tl.load(kv_ptr + base + 384 + offs_d[None, :])
+
+            scores = tl.dot(q0, tl.trans(k0), out_dtype=tl.float32)
+            scores = tl.dot(q1, tl.trans(k1), scores)
+            scores = tl.dot(q2, tl.trans(k2), scores)
+            scores = tl.dot(q3, tl.trans(k3), scores)
+            scores = tl.where(valid[None, :], scores, -1e38)
+
+            m_ij = tl.max(scores, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.where(l_i > 0.0, tl.math.exp2(m_i - m_new), 0.0)
+            p = tl.where(valid[None, :], tl.math.exp2(scores - m_new[:, None]), 0.0)
+            p_bf16 = p.to(tl.bfloat16)
+
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            a0 = tl.dot(p_bf16, k0, a0 * alpha[:, None])
+            a1 = tl.dot(p_bf16, k1, a1 * alpha[:, None])
+            a2 = tl.dot(p_bf16, k2, a2 * alpha[:, None])
+            a3 = tl.dot(p_bf16, k3, a3 * alpha[:, None])
+            m_i = m_new
+
+        has_valid = l_i > 0.0
+        inv_l = tl.where(has_valid, 1.0 / tl.where(has_valid, l_i, 1.0), 0.0)
+        o_base = out_ptr + (pid_t * H + offs_h[:, None]) * D
+        tl.store(o_base + offs_d[None, :], (a0 * inv_l[:, None]).to(tl.bfloat16))
+        tl.store(o_base + 128 + offs_d[None, :], (a1 * inv_l[:, None]).to(tl.bfloat16))
+        tl.store(o_base + 256 + offs_d[None, :], (a2 * inv_l[:, None]).to(tl.bfloat16))
+        tl.store(o_base + 384 + offs_d[None, :], (a3 * inv_l[:, None]).to(tl.bfloat16))
+
+
 @register_kernel(
     op="dsa_sparse_mla_prefill",
     backend="triton",
     arches=("sm103", "sm100", "sm90"),
     dtypes=("bf16",),
     phases=("prefill",),
-    priority=98,
-    graph_safe=False,
-    source="LightOps native Triton 16-head Shared-KV Tensor Core Sparse MLA Prefill",
+    priority=99,
+    graph_safe=True,
+    source="LightOps native Triton 1-stage 4x128-split Shared-KV Tensor Core Sparse MLA Prefill",
 )
 def dsa_sparse_mla_prefill_triton(
     q_absorbed: torch.Tensor,
@@ -227,9 +305,34 @@ def dsa_sparse_mla_prefill_triton(
     workspace: object | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return dsa_sparse_mla_decode_triton(
-        q_absorbed, kv_cache, topk_indices, sm_scale=sm_scale, workspace=workspace, out=out
+    if not _HAS_TRITON:
+        raise RuntimeError("Triton is not installed")
+    t_sz, h, d = q_absorbed.shape
+    if d != 512 or t_sz < 64:
+        return dsa_sparse_mla_decode_triton(
+            q_absorbed, kv_cache, topk_indices, sm_scale=sm_scale, workspace=workspace, out=out
+        )
+    topk = topk_indices.shape[1]
+    if sm_scale is None:
+        sm_scale = 1.0 / math.sqrt(256.0)
+    if out is None:
+        out = torch.empty_like(q_absorbed)
+
+    kv_flat = kv_cache.reshape(-1, 512)
+    bkv = 128 if t_sz <= 256 else 64
+    _dsa_sparse_mla_prefill_d4_kernel[(t_sz,)](
+        q_absorbed,
+        kv_flat,
+        topk_indices,
+        out,
+        topk,
+        float(sm_scale) * 1.4426950408889634,
+        H=h,
+        BKV=bkv,
+        num_warps=4,
+        num_stages=2,
     )
+    return out
 
 
 if _HAS_TRITON:

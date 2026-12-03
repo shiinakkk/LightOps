@@ -103,9 +103,9 @@ def dsa_sparse_mla_decode_cuda(
     arches=("sm103", "sm100", "sm90"),
     dtypes=("bf16",),
     phases=("prefill",),
-    priority=90,
-    graph_safe=False,
-    source="LightOps native CUDA Split-K Sparse MLA prefill",
+    priority=99,
+    graph_safe=True,
+    source="LightOps native Blackwell Warp-Specialized TMA Bulk + Tensor Core Sparse MLA Prefill (csrc/kernels/dsa/dsa_sparse_mla_prefill_sm100.cu)",
 )
 def dsa_sparse_mla_prefill_cuda(
     q_absorbed: torch.Tensor,
@@ -116,6 +116,18 @@ def dsa_sparse_mla_prefill_cuda(
     workspace: object | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    import lightops._lightops_C  # noqa: F401
+
+    if sm_scale is None:
+        sm_scale = 1.0 / math.sqrt(256.0)
+    if out is None:
+        out = torch.empty_like(q_absorbed)
+    if q_absorbed.shape[1] == 16 and q_absorbed.shape[2] == 512 and q_absorbed.dtype == torch.bfloat16:
+        kv_flat = kv_cache.reshape(-1, 512)
+        torch.ops._lightops_C.dsa_sparse_mla_prefill_sm100(
+            q_absorbed, kv_flat, topk_indices, out, float(sm_scale)
+        )
+        return out
     return dsa_sparse_mla_decode_cuda(
         q_absorbed, kv_cache, topk_indices, sm_scale=sm_scale, workspace=workspace, out=out
     )

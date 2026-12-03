@@ -107,6 +107,43 @@ __device__ __forceinline__ void tcgen05_cp_sf_1sm(uint32_t tmem_col, uint64_t sm
 #endif
 }
 
+// SM100 / SM103 BF16/FP16 UMMA Instruction Descriptor (32-bit, kind::f16 -> FP32 accum)
+__device__ __host__ __forceinline__ constexpr uint32_t make_umma_idesc_bf16(
+    uint32_t M,
+    uint32_t N,
+    bool a_trans = false,
+    bool b_trans = false
+) {
+    return (1u << 4)                     // D = FP32
+         | (1u << 7)                     // A = BF16
+         | (1u << 10)                    // B = BF16
+         | (a_trans ? (1u << 15) : 0u)   // A M-major (transposed)
+         | (b_trans ? (1u << 16) : 0u)   // B N-major (transposed)
+         | (((N >> 3) & 0x3fu) << 17)
+         | (((M >> 4) & 0x1fu) << 24);
+}
+
+// BF16/FP16 UMMA (1-SM CTA group, kind::f16)
+__device__ __forceinline__ void tcgen05_mma_f16_1sm(
+    uint32_t tmem_c,
+    uint64_t desc_a,
+    uint64_t desc_b,
+    uint32_t idesc,
+    uint32_t accum_enable
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile(
+        "{\n\t"
+        ".reg .pred p;\n\t"
+        "setp.ne.b32 p, %4, 0;\n\t"
+        "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n\t"
+        "}\n"
+        :: "r"(tmem_c), "l"(desc_a), "l"(desc_b), "r"(idesc), "r"(accum_enable)
+        : "memory"
+    );
+#endif
+}
+
 // Block-scaled FP8/FP6/FP4 UMMA (1-SM CTA group)
 __device__ __forceinline__ void tcgen05_mma_mxf8_1sm(
     uint32_t tmem_c,

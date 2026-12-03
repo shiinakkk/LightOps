@@ -129,6 +129,13 @@ void dsa_sparse_mla_decode_cuda(
     torch::Tensor& out,
     double sm_scale
 );
+void dsa_sparse_mla_prefill_sm100_cuda(
+    const torch::Tensor& q_absorbed,
+    const torch::Tensor& kv_cache,
+    const torch::Tensor& topk_indices,
+    torch::Tensor& out,
+    double sm_scale
+);
 #endif
 #ifdef LIGHTOPS_HAS_moe
 void moe_topk_route_cuda(
@@ -165,6 +172,7 @@ TORCH_LIBRARY(_lightops_C, m) {
     m.def("dsa_indexer_mqa_logits(Tensor q_idx, Tensor k_cache, Tensor weights, Tensor block_table, Tensor seq_lens, Tensor(a!) scores) -> ()");
     m.def("dsa_radix_topk_to_slots(Tensor scores, Tensor block_table, Tensor seq_lens, Tensor(a!) physical_slots, int page_size) -> ()");
     m.def("dsa_sparse_mla_decode(Tensor q_absorbed, Tensor kv_cache, Tensor topk_indices, Tensor(a!) o_partial, Tensor(b!) lse_partial, Tensor(c!) out, float sm_scale) -> ()");
+    m.def("dsa_sparse_mla_prefill_sm100(Tensor q_absorbed, Tensor kv_cache, Tensor topk_indices, Tensor(a!) out, float sm_scale) -> ()");
 #endif
 #ifdef LIGHTOPS_HAS_moe
     m.def("moe_topk_route(Tensor router_logits, Tensor? bias, Tensor(a!) topk_weights, Tensor(b!) topk_ids, int topk, float routed_scaling_factor, bool renormalize) -> ()");
@@ -192,6 +200,7 @@ TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
     m.impl("dsa_indexer_mqa_logits", &lightops::dsa_indexer_mqa_logits_cuda);
     m.impl("dsa_radix_topk_to_slots", &lightops::dsa_radix_topk_to_slots_cuda);
     m.impl("dsa_sparse_mla_decode", &lightops::dsa_sparse_mla_decode_cuda);
+    m.impl("dsa_sparse_mla_prefill_sm100", &lightops::dsa_sparse_mla_prefill_sm100_cuda);
 #endif
 #ifdef LIGHTOPS_HAS_moe
     m.impl("moe_topk_route", &lightops::moe_topk_route_cuda);

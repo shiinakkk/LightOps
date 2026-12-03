@@ -30,6 +30,7 @@ MODULE_SOURCES: dict[str, list[str]] = {
     ],
     "dsa": [
         "csrc/kernels/dsa/dsa_ops.cu",
+        "csrc/kernels/dsa/dsa_sparse_mla_prefill_sm100.cu",
     ],
     "moe": [
         "csrc/kernels/moe/moe_topk_route.cu",

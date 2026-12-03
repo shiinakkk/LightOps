@@ -76,6 +76,49 @@ __device__ __forceinline__ void tma_load_2d(
 #endif
 }
 
+__device__ __forceinline__ void tma_load_1d(
+    void* smem_dst,
+    const void* gmem_src,
+    uint32_t bytes,
+    uint64_t* bar
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    uint32_t dst = smem_ptr_to_u32(smem_dst);
+    uint32_t mbar = smem_ptr_to_u32(bar);
+    asm volatile(
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes"
+        " [%0], [%1], %2, [%3];\n"
+        :: "r"(dst), "l"(gmem_src), "r"(bytes), "r"(mbar)
+        : "memory"
+    );
+#endif
+}
+
+// Blackwell (sm_100a/sm_103a) Hardware TMA 2D Gather4: loads 4 arbitrary rows x box_x
+// directly from GMEM/L2 into SMEM with full hardware swizzling (e.g., SWIZZLE_128B).
+__device__ __forceinline__ void tma_gather4_2d(
+    void* smem_dst,
+    const CUtensorMap* desc,
+    uint64_t* bar,
+    int32_t col_x,
+    int32_t y0,
+    int32_t y1,
+    int32_t y2,
+    int32_t y3
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    uint32_t dst = smem_ptr_to_u32(smem_dst);
+    uint32_t mbar = smem_ptr_to_u32(bar);
+    asm volatile(
+        "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes"
+        " [%0], [%1, {%3, %4, %5, %6, %7}], [%2];\n"
+        :: "r"(dst), "l"(desc), "r"(mbar),
+           "r"(col_x), "r"(y0), "r"(y1), "r"(y2), "r"(y3)
+        : "memory"
+    );
+#endif
+}
+
 __device__ __forceinline__ void tma_store_2d(
     const CUtensorMap* desc,
     const void* smem_src,
@@ -164,6 +207,24 @@ inline CUtensorMap make_tma_2d_bf16_store(
         CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
     );
     TORCH_CHECK(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled (BF16 C) failed: ", static_cast<int>(res));
+    return map;
+}
+
+inline CUtensorMap make_tma_2d_bf16_gather4_swizzle128(
+    const void* gmem_ptr, uint64_t dim_x_inner, uint64_t dim_y_outer, uint32_t box_x = 64
+) {
+    CUtensorMap map{};
+    cuuint64_t global_dim[2] = {dim_x_inner, dim_y_outer};
+    cuuint64_t global_stride[1] = {dim_x_inner * 2ULL};
+    cuuint32_t box_dim[2] = {box_x, 1};
+    cuuint32_t elem_stride[2] = {1, 1};
+    CUresult res = cuTensorMapEncodeTiled(
+        &map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, const_cast<void*>(gmem_ptr),
+        global_dim, global_stride, box_dim, elem_stride,
+        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+        CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
+    );
+    TORCH_CHECK(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled (BF16 gather4) failed: ", static_cast<int>(res));
     return map;
 }
 
