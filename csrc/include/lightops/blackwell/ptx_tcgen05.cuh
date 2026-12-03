@@ -252,4 +252,41 @@ __device__ __forceinline__ void tmem_ld_32x32b_x32(
 #endif
 }
 
+// Wait for pending tcgen05.ld / tcgen05.st operations
+__device__ __forceinline__ void tmem_wait_ld() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile("tcgen05.wait::ld.sync.aligned;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void tmem_wait_st() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile("tcgen05.wait::st.sync.aligned;\n" ::: "memory");
+#endif
+}
+
+// Store 32 FP32 accumulator registers to TMEM (32dp32b x32)
+__device__ __forceinline__ void tmem_st_32x32b_x32(
+    uint32_t tmem_addr,
+    const float (&r)[32]
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile(
+        "tcgen05.st.sync.aligned.32x32b.x32.b32 [%0], "
+        "{%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,"
+        "%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32};\n"
+        :: "r"(tmem_addr),
+           "f"(r[0]), "f"(r[1]), "f"(r[2]), "f"(r[3]),
+           "f"(r[4]), "f"(r[5]), "f"(r[6]), "f"(r[7]),
+           "f"(r[8]), "f"(r[9]), "f"(r[10]), "f"(r[11]),
+           "f"(r[12]), "f"(r[13]), "f"(r[14]), "f"(r[15]),
+           "f"(r[16]), "f"(r[17]), "f"(r[18]), "f"(r[19]),
+           "f"(r[20]), "f"(r[21]), "f"(r[22]), "f"(r[23]),
+           "f"(r[24]), "f"(r[25]), "f"(r[26]), "f"(r[27]),
+           "f"(r[28]), "f"(r[29]), "f"(r[30]), "f"(r[31])
+        : "memory"
+    );
+#endif
+}
+
 }  // namespace lightops::blackwell
