@@ -32,15 +32,15 @@ ops:
 
   dsa_indexer_topk:
     default: cuda
-    fallback: tilelang
+    fallback: reference
 
   dsa_sparse_mla_prefill:
-    prefill: tilelang
-    fallback: cuda
+    prefill: cuda
+    fallback: reference
 
   dsa_sparse_mla_decode:
     decode: cuda
-    fallback: tilelang
+    fallback: reference
 
   fp8_block_gemm:
     default: cuda

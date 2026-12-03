@@ -1,5 +1,10 @@
 """DSA (DeepSeek Sparse Attention / KPool-DSA + MLA) operator interfaces (11/45 layers)."""
 
+from __future__ import annotations
+
+import torch
+
+from lightops.dispatch.router import dispatch
 from lightops.ops.isa import OpISASpec, register_isa
 
 register_isa(
@@ -19,3 +24,90 @@ register_isa(
         fuses_from=("rope", "write_paged_kv"),
     )
 )
+
+
+def dsa_indexer_topk(
+    q_idx: torch.Tensor,
+    k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    topk: int = 2048,
+    max_seq_len: int | None = None,
+    workspace: object | None = None,
+    out_slots: torch.Tensor | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> torch.Tensor:
+    """DSA Indexer MQA ReLU-weighted logits + Top-K physical KV slot selection."""
+    return dispatch(
+        "dsa_indexer_topk",
+        q_idx,
+        k_cache,
+        weights,
+        block_table,
+        seq_lens,
+        topk=topk,
+        max_seq_len=max_seq_len,
+        workspace=workspace,
+        out_slots=out_slots,
+        phase=phase,
+        dtype="bf16",
+        num_tokens=q_idx.shape[0],
+        backend=backend,
+    )
+
+
+def dsa_sparse_mla_decode(
+    q_absorbed: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_indices: torch.Tensor,
+    *,
+    sm_scale: float | None = None,
+    workspace: object | None = None,
+    out: torch.Tensor | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> torch.Tensor:
+    """DSA absorbed Sparse MLA decode (Split-K FlashDecoding, CUDA Graph safe)."""
+    return dispatch(
+        "dsa_sparse_mla_decode",
+        q_absorbed,
+        kv_cache,
+        topk_indices,
+        sm_scale=sm_scale,
+        workspace=workspace,
+        out=out,
+        phase=phase,
+        dtype="bf16",
+        num_tokens=q_absorbed.shape[0],
+        backend=backend,
+    )
+
+
+def dsa_sparse_mla_prefill(
+    q_absorbed: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_indices: torch.Tensor,
+    *,
+    sm_scale: float | None = None,
+    workspace: object | None = None,
+    out: torch.Tensor | None = None,
+    phase: str = "prefill",
+    backend: str | None = None,
+) -> torch.Tensor:
+    """DSA absorbed Sparse MLA prefill."""
+    return dispatch(
+        "dsa_sparse_mla_prefill",
+        q_absorbed,
+        kv_cache,
+        topk_indices,
+        sm_scale=sm_scale,
+        workspace=workspace,
+        out=out,
+        phase=phase,
+        dtype="bf16",
+        num_tokens=q_absorbed.shape[0],
+        backend=backend,
+    )

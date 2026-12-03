@@ -230,3 +230,28 @@ def test_kda_decode_conv1d_and_prefill_reference() -> None:
     y_seq = torch.cat(ys, dim=0)
     assert torch.allclose(y_pre.float(), y_seq.float(), atol=1e-5)
     assert torch.allclose(st_prefill[0], st_step[0], atol=1e-5)
+
+
+def test_dsa_indexer_and_sparse_mla_reference() -> None:
+    torch.manual_seed(3)
+    b, h_idx, d_idx, page_size = 2, 32, 128, 64
+    num_pages, max_pages, topk = 16, 4, 32
+    q_idx = torch.randn(b, h_idx, d_idx, dtype=torch.bfloat16)
+    k_cache = torch.randn(num_pages, page_size, d_idx, dtype=torch.bfloat16)
+    weights = torch.randn(b, h_idx, dtype=torch.float32) * (h_idx ** -0.5)
+    block_table = torch.arange(b * max_pages, dtype=torch.int32).view(b, max_pages)
+    seq_lens = torch.tensor([128, 96], dtype=torch.int32)
+
+    slots = lightops.ops.dsa_indexer_topk(
+        q_idx, k_cache, weights, block_table, seq_lens, topk=topk, backend="reference"
+    )
+    assert slots.shape == (b, topk) and slots.dtype == torch.int32
+    assert (slots >= 0).all()
+
+    h_mla, d_mla = 4, 512
+    kv_mla = torch.randn(num_pages * page_size, d_mla, dtype=torch.bfloat16) * 0.1
+    q_abs = torch.randn(b, h_mla, d_mla, dtype=torch.bfloat16) * 0.1
+    out_dec = lightops.ops.dsa_sparse_mla_decode(q_abs, kv_mla, slots, backend="reference")
+    out_pre = lightops.ops.dsa_sparse_mla_prefill(q_abs, kv_mla, slots, backend="reference")
+    assert out_dec.shape == (b, h_mla, d_mla) and out_dec.dtype == torch.bfloat16
+    assert torch.equal(out_dec, out_pre)

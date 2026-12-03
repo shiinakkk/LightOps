@@ -104,6 +104,33 @@ void causal_conv1d_update_cuda(
 );
 #endif
 
+#ifdef LIGHTOPS_HAS_dsa
+void dsa_indexer_mqa_logits_cuda(
+    const torch::Tensor& q_idx,
+    const torch::Tensor& k_cache,
+    const torch::Tensor& weights,
+    const torch::Tensor& block_table,
+    const torch::Tensor& seq_lens,
+    torch::Tensor& scores
+);
+void dsa_map_topk_to_slots_cuda(
+    const torch::Tensor& logical_idx,
+    const torch::Tensor& block_table,
+    const torch::Tensor& seq_lens,
+    torch::Tensor& physical_slots,
+    int64_t page_size
+);
+void dsa_sparse_mla_decode_cuda(
+    const torch::Tensor& q_absorbed,
+    const torch::Tensor& kv_cache,
+    const torch::Tensor& topk_indices,
+    torch::Tensor& o_partial,
+    torch::Tensor& lse_partial,
+    torch::Tensor& out,
+    double sm_scale
+);
+#endif
+
 }  // namespace lightops
 
 TORCH_LIBRARY(_lightops_C, m) {
@@ -123,6 +150,11 @@ TORCH_LIBRARY(_lightops_C, m) {
     m.def("kda_recurrent_decode(Tensor q, Tensor k, Tensor v, Tensor a, Tensor b_gate, Tensor A_log, Tensor dt_bias, Tensor(a!) ssm_state, Tensor cache_indices, Tensor(b!) out, float scale, bool safe_gate, float safe_gate_lower_bound, float beta_scale, bool use_qk_l2norm) -> ()");
     m.def("causal_conv1d_update(Tensor x, Tensor(a!) conv_state, Tensor weight, Tensor? bias, Tensor cache_indices, Tensor(b!) out, bool apply_silu) -> ()");
 #endif
+#ifdef LIGHTOPS_HAS_dsa
+    m.def("dsa_indexer_mqa_logits(Tensor q_idx, Tensor k_cache, Tensor weights, Tensor block_table, Tensor seq_lens, Tensor(a!) scores) -> ()");
+    m.def("dsa_map_topk_to_slots(Tensor logical_idx, Tensor block_table, Tensor seq_lens, Tensor(a!) physical_slots, int page_size) -> ()");
+    m.def("dsa_sparse_mla_decode(Tensor q_absorbed, Tensor kv_cache, Tensor topk_indices, Tensor(a!) o_partial, Tensor(b!) lse_partial, Tensor(c!) out, float sm_scale) -> ()");
+#endif
 }
 
 TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
@@ -141,6 +173,11 @@ TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
 #ifdef LIGHTOPS_HAS_kda
     m.impl("kda_recurrent_decode", &lightops::kda_recurrent_decode_cuda);
     m.impl("causal_conv1d_update", &lightops::causal_conv1d_update_cuda);
+#endif
+#ifdef LIGHTOPS_HAS_dsa
+    m.impl("dsa_indexer_mqa_logits", &lightops::dsa_indexer_mqa_logits_cuda);
+    m.impl("dsa_map_topk_to_slots", &lightops::dsa_map_topk_to_slots_cuda);
+    m.impl("dsa_sparse_mla_decode", &lightops::dsa_sparse_mla_decode_cuda);
 #endif
 }
 

@@ -3,6 +3,7 @@
 import lightops.backends  # noqa: F401 - register all native backends on import
 
 from lightops.ops import comm, dsa, gemm, kda, memory, moe, spec  # noqa: F401
+from lightops.ops.dsa import dsa_indexer_topk, dsa_sparse_mla_decode, dsa_sparse_mla_prefill
 from lightops.ops.fusion_rules import (
     FusionRule,
     get_fusion_rule,
@@ -29,6 +30,9 @@ __all__ = [
     "OpISASpec",
     "bf16_gemm",
     "causal_conv1d_update",
+    "dsa_indexer_topk",
+    "dsa_sparse_mla_decode",
+    "dsa_sparse_mla_prefill",
     "embedding",
     "find_fused_op",
     "fp8_block_gemm",

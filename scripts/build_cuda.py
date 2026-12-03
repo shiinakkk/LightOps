@@ -28,6 +28,9 @@ MODULE_SOURCES: dict[str, list[str]] = {
     "kda": [
         "csrc/kernels/kda/kda_decode.cu",
     ],
+    "dsa": [
+        "csrc/kernels/dsa/dsa_ops.cu",
+    ],
 }
 
 
