@@ -165,6 +165,27 @@ __device__ __forceinline__ void tcgen05_mma_f16_1sm_ts(
 #endif
 }
 
+// Weight-Stationary BF16/FP16 UMMA (1-SM CTA group, kind::f16 -> FP32 accum, N/2 TMEM cols across DP 0..31 & 64..95)
+__device__ __forceinline__ void tcgen05_mma_ws_f16_1sm(
+    uint32_t tmem_c,
+    uint64_t desc_a,
+    uint64_t desc_b,
+    uint32_t idesc,
+    uint32_t accum_enable
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile(
+        "{\n\t"
+        ".reg .pred p;\n\t"
+        "setp.ne.b32 p, %4, 0;\n\t"
+        "tcgen05.mma.ws.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n\t"
+        "}\n"
+        :: "r"(tmem_c), "l"(desc_a), "l"(desc_b), "r"(idesc), "r"(accum_enable)
+        : "memory"
+    );
+#endif
+}
+
 // Block-scaled FP8/FP6/FP4 UMMA (1-SM CTA group)
 __device__ __forceinline__ void tcgen05_mma_mxf8_1sm(
     uint32_t tmem_c,
