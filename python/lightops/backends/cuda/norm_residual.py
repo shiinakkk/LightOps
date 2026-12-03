@@ -32,6 +32,39 @@ def silu_and_mul_fp8_quant_cuda(
     return out_fp8, out_scale
 
 
+_CUDA_DTYPE_SUPPORTED = (torch.bfloat16, torch.float16, torch.float32)
+
+
+@register_kernel(
+    op="rms_norm",
+    backend="cuda",
+    arches=("sm103", "sm100", "sm90"),
+    dtypes=("bf16", "fp16", "fp32"),
+    phases=("prefill", "decode", "verify"),
+    priority=90,
+    graph_safe=True,
+    source="LightOps native CUDA kernel (csrc/kernels/norm_residual/rms_norm.cu)",
+)
+def rms_norm_cuda(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    import lightops._lightops_C  # noqa: F401
+
+    if x.dtype not in _CUDA_DTYPE_SUPPORTED:
+        raise ValueError(f"Unsupported dtype {x.dtype} for rms_norm_cuda")
+    x_c = x.contiguous()
+    w_c = weight.contiguous().to(dtype=x.dtype)
+    res = out if (out is not None and out.is_contiguous() and out.dtype == x.dtype) else torch.empty_like(x_c)
+    torch.ops._lightops_C.rms_norm(x_c, w_c, res, float(eps))
+    if out is not None and res is not out:
+        out.copy_(res)
+        return out
+    return res
+
+
 @register_kernel(
     op="mhc4_post_expand",
     backend="cuda",

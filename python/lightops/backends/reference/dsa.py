@@ -126,3 +126,75 @@ def dsa_sparse_mla_prefill_ref(
     return dsa_sparse_mla_decode_ref(
         q_absorbed, kv_cache, topk_indices, sm_scale=sm_scale, out=out
     )
+
+
+def _apply_rope_ref(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, interleaved: bool
+) -> torch.Tensor:
+    """Apply rotary embedding to [..., D] using cos/sin [..., rope_half]."""
+    rope_half = cos.shape[-1]
+    rope_dim = rope_half * 2
+    x_f = x.float()
+    x_rot = x_f[..., :rope_dim]
+    cos_e = cos.float().unsqueeze(-2) if x.ndim == 3 else cos.float()
+    sin_e = sin.float().unsqueeze(-2) if x.ndim == 3 else sin.float()
+    if interleaved:
+        x_even = x_rot[..., 0::2]
+        x_odd = x_rot[..., 1::2]
+        y_even = x_even * cos_e - x_odd * sin_e
+        y_odd = x_odd * cos_e + x_even * sin_e
+        y_rot = torch.stack([y_even, y_odd], dim=-1).flatten(-2)
+    else:
+        x1 = x_rot[..., :rope_half]
+        x2 = x_rot[..., rope_half:]
+        y_rot = torch.cat([x1 * cos_e - x2 * sin_e, x2 * cos_e + x1 * sin_e], dim=-1)
+    if rope_dim < x.shape[-1]:
+        return torch.cat([y_rot, x_f[..., rope_dim:]], dim=-1).to(x.dtype)
+    return y_rot.to(x.dtype)
+
+
+@register_kernel(
+    op="indexer_rope_write_paged_kv",
+    backend="reference",
+    arches=("any",),
+    dtypes=("any",),
+    phases=("prefill", "decode", "verify"),
+    priority=1,
+    graph_safe=False,
+    source="LightOps pure PyTorch Indexer RoPE + paged KV write reference",
+)
+def indexer_rope_write_paged_kv_ref(
+    q_idx: torch.Tensor,
+    k_idx: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    positions: torch.Tensor,
+    k_idx_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    *,
+    kv_latent: torch.Tensor | None = None,
+    kv_cache: torch.Tensor | None = None,
+    interleaved: bool = True,
+    out_q: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Golden reference for fused Indexer RoPE + paged k_idx/MLA KV cache write."""
+    pos = positions.clamp(min=0).long()
+    cos_t = cos[pos]
+    sin_t = sin[pos]
+
+    q_rot = _apply_rope_ref(q_idx, cos_t, sin_t, interleaved)
+    k_rot = _apply_rope_ref(k_idx, cos_t, sin_t, interleaved)
+
+    slots = slot_mapping.long()
+    valid = slots >= 0
+    if valid.any():
+        k_flat = k_idx_cache.reshape(-1, k_idx_cache.shape[-1])
+        k_flat[slots[valid]] = k_rot[valid].to(k_idx_cache.dtype)
+        if kv_latent is not None and kv_cache is not None:
+            kv_flat = kv_cache.reshape(-1, kv_cache.shape[-1])
+            kv_flat[slots[valid]] = kv_latent[valid].to(kv_cache.dtype)
+
+    if out_q is not None:
+        out_q.copy_(q_rot)
+        return out_q
+    return q_rot

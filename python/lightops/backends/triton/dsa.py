@@ -483,3 +483,168 @@ def dsa_indexer_topk_triton(
             scores, block_table, seq_lens, out_slots, page_size
         )
     return out_slots
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _indexer_rope_write_kv_kernel(
+        q_ptr,
+        k_ptr,
+        cos_ptr,
+        sin_ptr,
+        pos_ptr,
+        k_cache_ptr,
+        slot_ptr,
+        out_q_ptr,
+        kv_lat_ptr,
+        kv_cache_ptr,
+        H_idx,
+        D_idx: tl.constexpr,
+        D_idx_pad: tl.constexpr,
+        ROPE_HALF: tl.constexpr,
+        ROPE_HALF_PAD: tl.constexpr,
+        D_LAT: tl.constexpr,
+        INTERLEAVED: tl.constexpr,
+        HAS_LATENT: tl.constexpr,
+        BLOCK_LAT: tl.constexpr,
+    ):
+        t = tl.program_id(0)
+        pos = tl.maximum(0, tl.load(pos_ptr + t))
+        slot = tl.load(slot_ptr + t)
+
+        offs_r = tl.arange(0, ROPE_HALF_PAD)
+        mask_r = offs_r < ROPE_HALF
+        c = tl.load(cos_ptr + pos * ROPE_HALF + offs_r, mask=mask_r, other=1.0).to(tl.float32)
+        s = tl.load(sin_ptr + pos * ROPE_HALF + offs_r, mask=mask_r, other=0.0).to(tl.float32)
+        rope_dim = ROPE_HALF * 2
+
+        if INTERLEAVED:
+            idx0 = offs_r * 2
+            idx1 = offs_r * 2 + 1
+        else:
+            idx0 = offs_r
+            idx1 = offs_r + ROPE_HALF
+
+        # Rotate Q heads
+        for h in range(H_idx):
+            base_qh = (t * H_idx + h) * D_idx
+            x0 = tl.load(q_ptr + base_qh + idx0, mask=mask_r, other=0.0).to(tl.float32)
+            x1 = tl.load(q_ptr + base_qh + idx1, mask=mask_r, other=0.0).to(tl.float32)
+            tl.store(
+                out_q_ptr + base_qh + idx0,
+                (x0 * c - x1 * s).to(out_q_ptr.dtype.element_ty),
+                mask=mask_r,
+            )
+            tl.store(
+                out_q_ptr + base_qh + idx1,
+                (x1 * c + x0 * s).to(out_q_ptr.dtype.element_ty),
+                mask=mask_r,
+            )
+            if rope_dim < D_idx:
+                offs_tail = rope_dim + tl.arange(0, D_idx_pad)
+                mask_tail = offs_tail < D_idx
+                xt = tl.load(q_ptr + base_qh + offs_tail, mask=mask_tail, other=0.0)
+                tl.store(out_q_ptr + base_qh + offs_tail, xt, mask=mask_tail)
+
+        # Rotate K & write to paged k_idx_cache
+        if slot >= 0:
+            base_k = t * D_idx
+            base_kc = slot * D_idx
+            kx0 = tl.load(k_ptr + base_k + idx0, mask=mask_r, other=0.0).to(tl.float32)
+            kx1 = tl.load(k_ptr + base_k + idx1, mask=mask_r, other=0.0).to(tl.float32)
+            tl.store(
+                k_cache_ptr + base_kc + idx0,
+                (kx0 * c - kx1 * s).to(k_cache_ptr.dtype.element_ty),
+                mask=mask_r,
+            )
+            tl.store(
+                k_cache_ptr + base_kc + idx1,
+                (kx1 * c + kx0 * s).to(k_cache_ptr.dtype.element_ty),
+                mask=mask_r,
+            )
+            if rope_dim < D_idx:
+                offs_tail = rope_dim + tl.arange(0, D_idx_pad)
+                mask_tail = offs_tail < D_idx
+                kt = tl.load(k_ptr + base_k + offs_tail, mask=mask_tail, other=0.0)
+                tl.store(
+                    k_cache_ptr + base_kc + offs_tail,
+                    kt.to(k_cache_ptr.dtype.element_ty),
+                    mask=mask_tail,
+                )
+
+            if HAS_LATENT:
+                for start in range(0, D_LAT, BLOCK_LAT):
+                    ol = start + tl.arange(0, BLOCK_LAT)
+                    ml = ol < D_LAT
+                    lv = tl.load(kv_lat_ptr + t * D_LAT + ol, mask=ml, other=0.0)
+                    tl.store(
+                        kv_cache_ptr + slot * D_LAT + ol,
+                        lv.to(kv_cache_ptr.dtype.element_ty),
+                        mask=ml,
+                    )
+
+
+@register_kernel(
+    op="indexer_rope_write_paged_kv",
+    backend="triton",
+    arches=("sm103", "sm100", "sm90"),
+    dtypes=("bf16", "fp8_e4m3"),
+    phases=("prefill", "decode", "verify"),
+    priority=85,
+    graph_safe=True,
+    source="LightOps native Triton Indexer RoPE + paged KV write kernel",
+)
+def indexer_rope_write_paged_kv_triton(
+    q_idx: torch.Tensor,
+    k_idx: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    positions: torch.Tensor,
+    k_idx_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    *,
+    kv_latent: torch.Tensor | None = None,
+    kv_cache: torch.Tensor | None = None,
+    interleaved: bool = True,
+    out_q: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if not _HAS_TRITON:
+        raise RuntimeError("Triton is not installed")
+    t_len, h_idx, d_idx = q_idx.shape
+    rope_half = cos.shape[-1]
+    res_q = out_q if (out_q is not None and out_q.is_contiguous()) else torch.empty_like(q_idx)
+    if t_len == 0:
+        return res_q
+
+    k_flat = k_idx_cache.reshape(-1, d_idx)
+    has_lat = kv_latent is not None and kv_cache is not None
+    d_lat = kv_latent.shape[-1] if has_lat else 0
+    kv_flat = kv_cache.reshape(-1, d_lat) if has_lat else k_flat
+
+    _indexer_rope_write_kv_kernel[(t_len,)](
+        q_idx.contiguous(),
+        k_idx.contiguous(),
+        cos.contiguous(),
+        sin.contiguous(),
+        positions.contiguous(),
+        k_flat,
+        slot_mapping.contiguous(),
+        res_q,
+        kv_latent.contiguous() if has_lat else k_flat,
+        kv_flat,
+        h_idx,
+        D_idx=d_idx,
+        D_idx_pad=triton.next_power_of_2(d_idx),
+        ROPE_HALF=rope_half,
+        ROPE_HALF_PAD=max(16, triton.next_power_of_2(rope_half)),
+        D_LAT=d_lat,
+        INTERLEAVED=interleaved,
+        HAS_LATENT=has_lat,
+        BLOCK_LAT=512 if d_lat >= 512 else max(128, triton.next_power_of_2(max(1, d_lat))),
+        num_warps=4,
+    )
+    if out_q is not None and out_q.data_ptr() != res_q.data_ptr():
+        out_q.copy_(res_q)
+        return out_q
+    return res_q

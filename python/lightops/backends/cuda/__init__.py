@@ -1,1 +1,1 @@
-from lightops.backends.cuda import dsa, gemm, kda, moe, norm_residual  # noqa: F401
+from lightops.backends.cuda import comm, dsa, gemm, kda, memory, moe, norm_residual, spec  # noqa: F401

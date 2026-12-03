@@ -1,1 +1,1 @@
-from lightops.backends.reference import dsa, gemm, kda, moe, norm_residual, standard  # noqa: F401
+from lightops.backends.reference import comm, dsa, gemm, kda, memory, moe, norm_residual, spec, standard  # noqa: F401

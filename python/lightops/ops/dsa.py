@@ -111,3 +111,41 @@ def dsa_sparse_mla_prefill(
         num_tokens=q_absorbed.shape[0],
         backend=backend,
     )
+
+
+def indexer_rope_write_paged_kv(
+    q_idx: torch.Tensor,
+    k_idx: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    positions: torch.Tensor,
+    k_idx_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    *,
+    kv_latent: torch.Tensor | None = None,
+    kv_cache: torch.Tensor | None = None,
+    interleaved: bool = True,
+    out_q: torch.Tensor | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> torch.Tensor:
+    """Fused Indexer RoPE (Q/K) + paged k_idx_cache & optional MLA latent kv_cache write."""
+    dtype_tag = "fp8_e4m3" if (kv_cache is not None and kv_cache.dtype == torch.float8_e4m3fn) else "bf16"
+    return dispatch(
+        "indexer_rope_write_paged_kv",
+        q_idx,
+        k_idx,
+        cos,
+        sin,
+        positions,
+        k_idx_cache,
+        slot_mapping,
+        kv_latent=kv_latent,
+        kv_cache=kv_cache,
+        interleaved=interleaved,
+        out_q=out_q,
+        phase=phase,
+        dtype=dtype_tag,
+        num_tokens=q_idx.shape[0],
+        backend=backend,
+    )

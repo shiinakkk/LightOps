@@ -35,6 +35,91 @@ if is_triton_available():
         tl.store(out_fp8_ptr + row * stride_out_m + offs, q)
         tl.store(out_scale_ptr + row * stride_scale_m + group, scale)
 
+    @triton.jit
+    def _rms_norm_kernel(
+        x_ptr,
+        w_ptr,
+        out_ptr,
+        stride_m,
+        stride_out_m,
+        D,
+        eps,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        x_row = x_ptr + row * stride_m
+        out_row = out_ptr + row * stride_out_m
+
+        if D <= BLOCK_D:
+            offs = tl.arange(0, BLOCK_D)
+            mask = offs < D
+            x = tl.load(x_row + offs, mask=mask, other=0.0)
+            x_f = x.to(tl.float32)
+            mean_sq = tl.sum(x_f * x_f, axis=0) / D
+            inv_rms = tl.math.rsqrt(mean_sq + eps)
+            w = tl.load(w_ptr + offs, mask=mask, other=1.0)
+            y = (x_f * inv_rms).to(x.dtype) * w
+            tl.store(out_row + offs, y, mask=mask)
+        else:
+            acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+            for start in range(0, D, BLOCK_D):
+                offs = start + tl.arange(0, BLOCK_D)
+                mask = offs < D
+                x_f = tl.load(x_row + offs, mask=mask, other=0.0).to(tl.float32)
+                acc += x_f * x_f
+            inv_rms = tl.math.rsqrt(tl.sum(acc, axis=0) / D + eps)
+            for start in range(0, D, BLOCK_D):
+                offs = start + tl.arange(0, BLOCK_D)
+                mask = offs < D
+                x = tl.load(x_row + offs, mask=mask, other=0.0)
+                w = tl.load(w_ptr + offs, mask=mask, other=1.0)
+                y = (x.to(tl.float32) * inv_rms).to(x.dtype) * w
+                tl.store(out_row + offs, y, mask=mask)
+
+
+@register_kernel(
+    op="rms_norm",
+    backend="triton",
+    arches=("sm103", "sm100", "sm90"),
+    dtypes=("bf16", "fp16", "fp32"),
+    phases=("prefill", "decode", "verify"),
+    priority=75,
+    graph_safe=True,
+    source="LightOps native Triton RMSNorm kernel",
+)
+def rms_norm_triton(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    orig_shape = x.shape
+    d = orig_shape[-1]
+    x_2d = x.contiguous().view(-1, d)
+    m = x_2d.shape[0]
+    w = weight.contiguous().view(-1)
+
+    res = out if out is not None else torch.empty_like(x)
+    out_2d = res.view(-1, d) if res.is_contiguous() else torch.empty_like(x_2d)
+    if m == 0:
+        return res
+
+    block_d = min(8192, max(128, triton.next_power_of_2(d)))
+    _rms_norm_kernel[(m,)](
+        x_2d,
+        w,
+        out_2d,
+        x_2d.stride(0),
+        out_2d.stride(0),
+        d,
+        float(eps),
+        BLOCK_D=block_d,
+    )
+    if out is not None and not res.is_contiguous():
+        out.copy_(out_2d.view(orig_shape))
+        return out
+    return res
+
 
 @register_kernel(
     op="silu_and_mul_fp8_quant",

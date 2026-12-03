@@ -131,3 +131,53 @@ def dsa_sparse_mla_prefill_cuda(
     return dsa_sparse_mla_decode_cuda(
         q_absorbed, kv_cache, topk_indices, sm_scale=sm_scale, workspace=workspace, out=out
     )
+
+
+@register_kernel(
+    op="indexer_rope_write_paged_kv",
+    backend="cuda",
+    arches=("sm103", "sm100", "sm90"),
+    dtypes=("bf16", "fp8_e4m3"),
+    phases=("prefill", "decode", "verify"),
+    priority=90,
+    graph_safe=True,
+    source="LightOps native CUDA Indexer RoPE + paged KV write (csrc/kernels/dsa/dsa_rope_kv.cu)",
+)
+def indexer_rope_write_paged_kv_cuda(
+    q_idx: torch.Tensor,
+    k_idx: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    positions: torch.Tensor,
+    k_idx_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    *,
+    kv_latent: torch.Tensor | None = None,
+    kv_cache: torch.Tensor | None = None,
+    interleaved: bool = True,
+    out_q: torch.Tensor | None = None,
+) -> torch.Tensor:
+    import lightops._lightops_C  # noqa: F401
+
+    res_q = out_q if (out_q is not None and out_q.is_contiguous()) else torch.empty_like(q_idx)
+    if q_idx.shape[0] == 0:
+        return res_q
+    k_flat = k_idx_cache.reshape(-1, k_idx_cache.shape[-1])
+    kv_flat = kv_cache.reshape(-1, kv_cache.shape[-1]) if kv_cache is not None else None
+    torch.ops._lightops_C.indexer_rope_write_paged_kv(
+        q_idx.contiguous(),
+        k_idx.contiguous(),
+        cos.float().contiguous(),
+        sin.float().contiguous(),
+        positions.to(torch.int32).contiguous(),
+        k_flat,
+        slot_mapping.to(torch.int32).contiguous(),
+        kv_latent.contiguous() if kv_latent is not None else None,
+        kv_flat,
+        res_q,
+        bool(interleaved),
+    )
+    if out_q is not None and out_q.data_ptr() != res_q.data_ptr():
+        out_q.copy_(res_q)
+        return out_q
+    return res_q

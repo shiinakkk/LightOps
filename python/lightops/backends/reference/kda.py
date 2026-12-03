@@ -200,3 +200,157 @@ def kda_chunk_prefill_ref(
         out.copy_(res)
         return out
     return res
+
+
+@register_kernel(
+    op="causal_conv1d_prefill",
+    backend="reference",
+    arches=("any",),
+    dtypes=("any",),
+    phases=("prefill",),
+    priority=1,
+    graph_safe=False,
+    source="LightOps pure PyTorch width-4 causal conv1d prefill reference",
+)
+def causal_conv1d_prefill_ref(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    conv_state: torch.Tensor | None = None,
+    cache_indices: torch.Tensor | None = None,
+    cu_seqlens: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    apply_silu: bool = True,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Golden reference for width-4 causal conv1d prefill."""
+    is_3d = x.ndim == 3
+    if is_3d:
+        b_sz, t_seq, d = x.shape
+        x_flat = x.reshape(b_sz * t_seq, d)
+        seq_ranges = [(bi * t_seq, (bi + 1) * t_seq) for bi in range(b_sz)]
+    else:
+        t_tot, d = x.shape
+        x_flat = x
+        if cu_seqlens is not None:
+            cu = cu_seqlens.tolist()
+            seq_ranges = [(int(cu[bi]), int(cu[bi + 1])) for bi in range(len(cu) - 1)]
+        else:
+            seq_ranges = [(0, t_tot)]
+
+    wf = weight.squeeze(1).float() if weight.ndim == 3 else weight.float()
+    bf = bias.float() if bias is not None else None
+    res = torch.empty_like(x_flat)
+
+    for bi, (t0, t1) in enumerate(seq_ranges):
+        seq_len = t1 - t0
+        if seq_len <= 0:
+            continue
+        x_seq = x_flat[t0:t1].float()  # [L, D]
+        pad = torch.zeros((3, d), dtype=torch.float32, device=x.device)
+        x_pad = torch.cat([pad, x_seq], dim=0)  # [L + 3, D]
+        win = torch.stack(
+            [x_pad[0:seq_len], x_pad[1 : seq_len + 1], x_pad[2 : seq_len + 2], x_pad[3 : seq_len + 3]],
+            dim=-1,
+        )  # [L, D, 4]
+        y = (win * wf.unsqueeze(0)).sum(dim=-1)
+        if bf is not None:
+            y = y + bf.unsqueeze(0)
+        if apply_silu:
+            y = F.silu(y)
+        res[t0:t1].copy_(y.to(x.dtype))
+
+        if conv_state is not None:
+            slot = int(cache_indices[bi].item()) if cache_indices is not None else bi
+            if slot >= 0:
+                state_w = conv_state.shape[2]
+                tail = x_pad[seq_len + 3 - state_w : seq_len + 3].t().to(conv_state.dtype)
+                conv_state[slot].copy_(tail)
+
+    res_shaped = res.view_as(x)
+    if out is not None:
+        out.copy_(res_shaped)
+        return out
+    return res_shaped
+
+
+@register_kernel(
+    op="kda_replayssm_verify",
+    backend="reference",
+    arches=("any",),
+    dtypes=("any",),
+    phases=("verify",),
+    priority=1,
+    graph_safe=False,
+    source="LightOps pure PyTorch KDA ReplaySSM speculative verify reference",
+)
+def kda_replayssm_verify_ref(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    b_gate: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_state: torch.Tensor,
+    cache_indices: torch.Tensor,
+    *,
+    accept_lens: torch.Tensor | None = None,
+    commit_last: bool = False,
+    step_states: torch.Tensor | None = None,
+    scale: float | None = None,
+    safe_gate: bool = True,
+    safe_gate_lower_bound: float = -5.0,
+    beta_scale: float = 1.0,
+    use_qk_l2norm: bool = True,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Golden reference for S-step speculative verify + ReplaySSM rollback/commit."""
+    b_sz, s_len, h, k_dim = q.shape
+    v_dim = v.shape[-1]
+    if scale is None:
+        scale = 1.0 / math.sqrt(k_dim)
+
+    res = torch.zeros((b_sz, s_len, h, v_dim), dtype=q.dtype, device=q.device)
+    work_state = ssm_state.clone()
+    one_slot = torch.zeros((1,), dtype=torch.int32, device=q.device)
+
+    for bi in range(b_sz):
+        slot = int(cache_indices[bi].item())
+        if slot < 0:
+            continue
+        one_slot[0] = slot
+        acc_len = (
+            max(0, min(s_len, int(accept_lens[bi].item())))
+            if accept_lens is not None
+            else (s_len if commit_last else 0)
+        )
+        committed = work_state[slot].clone()
+        for t in range(s_len):
+            res[bi : bi + 1, t] = kda_recurrent_decode_ref(
+                q[bi : bi + 1, t],
+                k[bi : bi + 1, t],
+                v[bi : bi + 1, t],
+                a[bi : bi + 1, t],
+                b_gate[bi : bi + 1, t],
+                A_log,
+                dt_bias,
+                work_state,
+                one_slot,
+                scale=scale,
+                safe_gate=safe_gate,
+                safe_gate_lower_bound=safe_gate_lower_bound,
+                beta_scale=beta_scale,
+                use_qk_l2norm=use_qk_l2norm,
+            )
+            if step_states is not None:
+                step_states[bi, t].copy_(work_state[slot].to(step_states.dtype))
+            if (t + 1) == acc_len:
+                committed = work_state[slot].clone()
+        if acc_len > 0:
+            ssm_state[slot].copy_(committed)
+
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
