@@ -1,8 +1,19 @@
-"""KDA (Kimi Delta Attention) & ReplaySSM operator interfaces (34/45 layers in GLM-5.3-Flash).
+"""KDA (Kimi Delta Attention) & ReplaySSM operator interfaces (34/45 layers in GLM-5.3-Flash)."""
 
-Planned ops (see docs/lightops_operator_inventory.md):
-- kda_chunk_prefill
-- kda_recurrent_decode
-- kda_replayssm_verify
-- causal_conv1d_prefill / causal_conv1d_update
-"""
+from lightops.ops.isa import OpISASpec, register_isa
+
+register_isa(
+    OpISASpec(name="kda_chunk_prefill", domain="kda", supported_dtypes=("bf16",), phases=("prefill",))
+)
+register_isa(
+    OpISASpec(name="kda_recurrent_decode", domain="kda", supported_dtypes=("bf16",), phases=("decode",))
+)
+register_isa(
+    OpISASpec(name="kda_replayssm_verify", domain="kda", supported_dtypes=("bf16",), phases=("verify",))
+)
+register_isa(
+    OpISASpec(name="causal_conv1d_prefill", domain="kda", supported_dtypes=("bf16",), phases=("prefill",))
+)
+register_isa(
+    OpISASpec(name="causal_conv1d_update", domain="kda", supported_dtypes=("bf16",), phases=("decode", "verify"))
+)

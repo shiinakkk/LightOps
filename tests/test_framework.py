@@ -85,3 +85,35 @@ def test_rms_norm_reference(device: torch.device) -> None:
     y = lightops.ops.rms_norm(x, w, backend="reference")
     assert y.shape == x.shape
     assert y.dtype == x.dtype
+
+
+def test_isa_registry_and_fusion_lookup(device: torch.device) -> None:
+    isa = lightops.ops.list_isa()
+    for required in (
+        "embedding",
+        "bf16_gemm",
+        "fp8_block_gemm",
+        "fp8_grouped_gemm_contiguous",
+        "fp8_grouped_gemm_masked",
+        "kda_chunk_prefill",
+        "kda_recurrent_decode",
+        "kda_replayssm_verify",
+        "dsa_sparse_mla_prefill",
+        "dsa_sparse_mla_decode",
+        "silu_and_mul_fp8_quant",
+        "mhc4_pre_norm_fp8_quant",
+        "tp_allreduce",
+    ):
+        assert required in isa
+
+    fused = lightops.ops.find_fused_op(("silu_and_mul", "fp8_dynamic_quant"))
+    assert fused is not None and fused.name == "silu_and_mul_fp8_quant"
+
+    ids = torch.tensor([1, 2, 3], dtype=torch.long, device=device)
+    emb_w = torch.randn((16, 64), dtype=torch.bfloat16, device=device)
+    emb = lightops.ops.embedding(ids, emb_w)
+    assert emb.shape == (3, 64)
+
+    lin_w = torch.randn((32, 64), dtype=torch.bfloat16, device=device)
+    out = lightops.ops.bf16_gemm(emb, lin_w)
+    assert out.shape == (3, 32)

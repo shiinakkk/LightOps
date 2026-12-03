@@ -8,7 +8,7 @@ from lightops.dispatch.registry import register_kernel
 @register_kernel(
     op="silu_and_mul_fp8_quant",
     backend="cuda",
-    arches=("sm100", "sm90"),
+    arches=("sm103", "sm100", "sm90"),
     dtypes=("bf16",),
     phases=("prefill", "decode"),
     priority=90,

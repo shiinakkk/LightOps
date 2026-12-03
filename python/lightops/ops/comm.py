@@ -1,7 +1,7 @@
-"""Low-latency NVLink TP=4 / EP collective communication interfaces.
+"""Low-latency NVLink TP=4 / EP collective communication interfaces."""
 
-Planned ops:
-- tp_allreduce (SM100 NVLink multimem / one-shot SymmMem)
-- tp_reducescatter
-- ep_alltoall
-"""
+from lightops.ops.isa import OpISASpec, register_isa
+
+register_isa(
+    OpISASpec(name="tp_allreduce", domain="comm", supported_dtypes=("bf16", "fp16", "fp32"))
+)

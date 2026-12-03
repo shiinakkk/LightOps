@@ -46,7 +46,7 @@ def register_kernel(
     *,
     op: str,
     backend: str,
-    arches: tuple[str, ...] = ("sm100", "sm90"),
+    arches: tuple[str, ...] = ("sm103", "sm100", "sm90"),
     dtypes: tuple[str, ...] = ("any",),
     phases: tuple[str, ...] = ("prefill", "decode"),
     priority: int = 50,

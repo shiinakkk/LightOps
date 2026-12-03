@@ -1,5 +1,5 @@
-# Target NVIDIA Blackwell (SM100 / B300) by default; override via -DLIGHTOPS_CUDA_ARCHS="100a;90a"
-set(LIGHTOPS_CUDA_ARCHS "100a" CACHE STRING "CUDA SM architectures to target")
+# Target NVIDIA B300 / Blackwell Ultra (SM103) and SM100 by default
+set(LIGHTOPS_CUDA_ARCHS "103a;100a" CACHE STRING "CUDA SM architectures to target")
 set(CMAKE_CUDA_ARCHITECTURES ${LIGHTOPS_CUDA_ARCHS})
 
 set(LIGHTOPS_CUDA_FLAGS

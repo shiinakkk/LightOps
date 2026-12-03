@@ -1,0 +1,87 @@
+# Default backend routing policy for NVIDIA B300 (SM103 / Blackwell Ultra) / GLM-5.3-Flash FP8
+# Override any op at runtime via LIGHTOPS_BACKEND_<OP_NAME>=cuda|tilelang|triton|reference
+
+target_arch: sm103
+
+ops:
+  embedding:
+    default: reference
+
+  bf16_gemm:
+    default: reference
+
+  kda_chunk_prefill:
+    prefill: tilelang
+    fallback: triton
+
+  kda_recurrent_decode:
+    decode: triton
+    fallback: cuda
+
+  kda_replayssm_verify:
+    verify: cuda
+    fallback: triton
+
+  causal_conv1d_prefill:
+    prefill: cuda
+    fallback: triton
+
+  causal_conv1d_update:
+    decode: cuda
+    fallback: triton
+
+  dsa_indexer_topk:
+    default: cuda
+    fallback: tilelang
+
+  dsa_sparse_mla_prefill:
+    prefill: tilelang
+    fallback: cuda
+
+  dsa_sparse_mla_decode:
+    decode: cuda
+    fallback: tilelang
+
+  fp8_block_gemm:
+    default: cuda
+
+  fp8_grouped_gemm_contiguous:
+    prefill: cuda
+
+  fp8_grouped_gemm_masked:
+    decode: cuda
+
+  moe_topk_route:
+    default: cuda
+    fallback: triton
+
+  silu_and_mul_fp8_quant:
+    default: cuda
+    fallback: triton
+
+  mhc4_pre_norm_fp8_quant:
+    default: tilelang
+    fallback: triton
+
+  mhc4_post_expand:
+    default: tilelang
+    fallback: triton
+
+  rms_norm:
+    default: triton
+    fallback: cuda
+
+  indexer_rope_write_paged_kv:
+    default: triton
+    fallback: cuda
+
+  tp_allreduce:
+    default: cuda
+
+  mtp_verify_accept:
+    verify: cuda
+    fallback: triton
+
+  sample_tokens:
+    decode: cuda
+    fallback: triton

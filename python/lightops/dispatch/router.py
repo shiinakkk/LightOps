@@ -19,6 +19,7 @@ def _load_policy_config(sm_arch: str) -> dict[str, Any]:
     candidates = [
         _CONFIG_DIR / f"b300_{sm_arch}.yaml",
         _CONFIG_DIR / f"{sm_arch}.yaml",
+        _CONFIG_DIR / "b300_sm103.yaml",
         _CONFIG_DIR / "b300_sm100.yaml",
     ]
     for path in candidates:

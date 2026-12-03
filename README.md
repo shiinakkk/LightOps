@@ -45,9 +45,11 @@ flowchart TD
 
 ```text
 LightOps/
+├── docs/                              # architecture.md, operator_inventory.md
 ├── pyproject.toml                     # Packaging (extras: [triton, tilelang, dev])
-├── CMakeLists.txt                     # Modular incremental builds (-DLIGHTOPS_BUILD_MODULES=...)
-├── cmake/CUDAArchFlags.cmake          # Default sm_100a + ptxas register stats
+├── CMakeLists.txt                     # Modular incremental CMake builds
+├── scripts/build_cuda.py              # Zero-CMake SM103 ninja builder (ideal inside GPU containers)
+├── cmake/CUDAArchFlags.cmake          # Default sm_103a;sm_100a + ptxas register stats
 ├── csrc/
 │   ├── include/lightops/              # Reusable C++/CUDA primitive headers (.cuh)
 │   ├── kernels/                       # Per-domain static libs (norm_residual / kda / dsa / gemm / moe / comm / spec / memory)
@@ -55,8 +57,8 @@ LightOps/
 ├── python/lightops/
 │   ├── common/                        # arch / workspace / contract / compile_cache / triton_utils / tilelang_utils
 │   ├── primitives/{triton,tilelang}/  # Reusable device-side DSL building blocks
-│   ├── dispatch/                      # registry / router / verify / configs/b300_sm100.yaml
-│   ├── ops/                           # L0 unified operator API (sole entry point for LightInfer)
+│   ├── dispatch/                      # registry / router / verify / configs/b300_sm103.yaml
+│   ├── ops/                           # L0 Target ISA + isa.py metadata (sole entry point for LightInfer)
 │   └── backends/{reference,triton,tilelang,cuda}/
 ├── tests/                             # Multi-backend accuracy regression + CUDA Graph audit
 └── benchmarks/                        # L2 flush + B300 Roofline (8 TB/s HBM, FP8 TFLOPS)
@@ -76,8 +78,11 @@ LightOps/
 # Editable Python install
 pip install -e ".[dev]"
 
-# Selective SM100 CUDA build on B300
-cmake -B build -G Ninja -DLIGHTOPS_CUDA_ARCHS="100a" -DLIGHTOPS_BUILD_MODULES="norm_residual"
+# Selective SM103 CUDA build on B300 (zero-CMake ninja builder)
+python3 scripts/build_cuda.py --arch sm_103a --modules norm_residual
+
+# Or via CMake + Ninja
+cmake -B build -G Ninja -DLIGHTOPS_CUDA_ARCHS="103a" -DLIGHTOPS_BUILD_MODULES="norm_residual"
 cmake --build build -j
 
 # Run unit tests across all available backends

@@ -1,7 +1,13 @@
-"""MoE routing, permutation, and unpermutation interfaces (288 routed + 1 shared, top-8).
+"""MoE routing, permutation, and unpermutation interfaces (288 routed + 1 shared, top-8)."""
 
-Planned ops:
-- moe_topk_route
-- moe_permute
-- moe_unpermute
-"""
+from lightops.ops.isa import OpISASpec, register_isa
+
+register_isa(
+    OpISASpec(name="moe_topk_route", domain="moe", supported_dtypes=("fp32", "bf16"))
+)
+register_isa(
+    OpISASpec(name="moe_permute", domain="moe", supported_dtypes=("bf16", "fp8_e4m3"))
+)
+register_isa(
+    OpISASpec(name="moe_unpermute", domain="moe", supported_dtypes=("bf16",))
+)

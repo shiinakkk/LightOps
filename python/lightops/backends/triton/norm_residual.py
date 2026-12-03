@@ -39,7 +39,7 @@ if is_triton_available():
 @register_kernel(
     op="silu_and_mul_fp8_quant",
     backend="triton",
-    arches=("sm100", "sm90"),
+    arches=("sm103", "sm100", "sm90"),
     dtypes=("bf16", "fp16"),
     phases=("prefill", "decode"),
     priority=60,
