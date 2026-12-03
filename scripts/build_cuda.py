@@ -17,7 +17,10 @@ from pathlib import Path
 from torch.utils.cpp_extension import load
 
 MODULE_SOURCES: dict[str, list[str]] = {
-    "norm_residual": ["csrc/kernels/norm_residual/silu_and_mul_fp8_quant.cu"],
+    "norm_residual": [
+        "csrc/kernels/norm_residual/silu_and_mul_fp8_quant.cu",
+        "csrc/kernels/norm_residual/mhc4.cu",
+    ],
 }
 
 

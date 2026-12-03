@@ -127,3 +127,29 @@ def test_fusion_rules_longest_match_order() -> None:
     prefill_targets = [r.target for r in lightops.ops.list_fusion_rules(phase="prefill")]
     assert "mega_fp8_moe_ep" not in prefill_targets
     assert "mhc4_pre_norm_fp8_quant" in prefill_targets
+
+
+def test_mhc4_pre_and_post_reference() -> None:
+    torch.manual_seed(0)
+    m, h = 4, 256
+    res = torch.randn(m, 4, h, dtype=torch.bfloat16)
+    branch = torch.randn(m, h, dtype=torch.bfloat16)
+    hc_fn = torch.randn(24, 4 * h, dtype=torch.bfloat16) * 0.02
+    hc_scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32)
+    hc_base = torch.randn(24, dtype=torch.float32) * 0.1
+    norm_w = torch.randn(h, dtype=torch.bfloat16)
+
+    y_bf16, post_mix, comb_mix, y_fp8, y_scale = lightops.ops.mhc4_pre_norm_fp8_quant(
+        res, hc_fn, hc_scale, hc_base, norm_w, backend="reference"
+    )
+    assert y_bf16.shape == (m, h) and y_bf16.dtype == torch.bfloat16
+    assert post_mix.shape == (m, 4)
+    assert comb_mix.shape == (m, 4, 4)
+    # Doubly-stochastic Sinkhorn property: row & col sums close to 1.0
+    assert torch.allclose(comb_mix.sum(dim=-1), torch.ones(m, 4), atol=1e-3)
+    assert torch.allclose(comb_mix.sum(dim=-2), torch.ones(m, 4), atol=1e-3)
+    assert y_fp8 is not None and y_fp8.shape == (m, h) and y_fp8.dtype == torch.float8_e4m3fn
+    assert y_scale is not None and y_scale.shape == (m, h // 128)
+
+    out_res = lightops.ops.mhc4_post_expand(res, branch, post_mix, comb_mix, backend="reference")
+    assert out_res.shape == (m, 4, h) and out_res.dtype == torch.bfloat16

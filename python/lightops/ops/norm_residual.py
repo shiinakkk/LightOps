@@ -113,3 +113,79 @@ def rms_norm(
         num_tokens=x.shape[0] if x.ndim >= 2 else 1,
         backend=backend,
     )
+
+
+def mhc4_post_expand(
+    residual: torch.Tensor,
+    branch_out: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb_mix: torch.Tensor,
+    *,
+    out_residual: torch.Tensor | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> torch.Tensor:
+    """4-stream mHC residual combination + branch output expansion."""
+    return dispatch(
+        "mhc4_post_expand",
+        residual,
+        branch_out,
+        post_mix,
+        comb_mix,
+        out_residual=out_residual,
+        phase=phase,
+        dtype=_DTYPE_TAG.get(residual.dtype, "any"),
+        num_tokens=residual.shape[0],
+        backend=backend,
+    )
+
+
+def mhc4_pre_norm_fp8_quant(
+    residual: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    norm_weight: torch.Tensor,
+    *,
+    rms_eps: float = 1e-6,
+    hc_pre_eps: float = 1e-6,
+    hc_sinkhorn_eps: float = 1e-6,
+    post_mult: float = 2.0,
+    sinkhorn_iters: int = 20,
+    norm_eps: float = 1e-5,
+    quantize_fp8: bool = True,
+    workspace: object | None = None,
+    y_bf16: torch.Tensor | None = None,
+    post_mix: torch.Tensor | None = None,
+    comb_mix: torch.Tensor | None = None,
+    y_fp8: torch.Tensor | None = None,
+    y_scale: torch.Tensor | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Fused 4-stream mHC pre-projection + Sinkhorn-20 + RMSNorm + optional 1x128 FP8 quant."""
+    return dispatch(
+        "mhc4_pre_norm_fp8_quant",
+        residual,
+        hc_fn,
+        hc_scale,
+        hc_base,
+        norm_weight,
+        rms_eps=rms_eps,
+        hc_pre_eps=hc_pre_eps,
+        hc_sinkhorn_eps=hc_sinkhorn_eps,
+        post_mult=post_mult,
+        sinkhorn_iters=sinkhorn_iters,
+        norm_eps=norm_eps,
+        quantize_fp8=quantize_fp8,
+        workspace=workspace,
+        y_bf16=y_bf16,
+        post_mix=post_mix,
+        comb_mix=comb_mix,
+        y_fp8=y_fp8,
+        y_scale=y_scale,
+        phase=phase,
+        dtype=_DTYPE_TAG.get(residual.dtype, "any"),
+        num_tokens=residual.shape[0],
+        backend=backend,
+    )

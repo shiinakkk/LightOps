@@ -60,12 +60,12 @@ ops:
     fallback: triton
 
   mhc4_pre_norm_fp8_quant:
-    default: tilelang
-    fallback: triton
+    default: cuda
+    fallback: reference
 
   mhc4_post_expand:
-    default: tilelang
-    fallback: triton
+    default: cuda
+    fallback: reference
 
   rms_norm:
     default: triton

@@ -10,7 +10,12 @@ from lightops.ops.fusion_rules import (
     register_fusion_rule,
 )
 from lightops.ops.isa import OpISASpec, find_fused_op, get_isa, list_isa, register_isa
-from lightops.ops.norm_residual import rms_norm, silu_and_mul_fp8_quant
+from lightops.ops.norm_residual import (
+    mhc4_post_expand,
+    mhc4_pre_norm_fp8_quant,
+    rms_norm,
+    silu_and_mul_fp8_quant,
+)
 from lightops.ops.standard import bf16_gemm, embedding
 
 __all__ = [
@@ -23,6 +28,8 @@ __all__ = [
     "get_isa",
     "list_fusion_rules",
     "list_isa",
+    "mhc4_post_expand",
+    "mhc4_pre_norm_fp8_quant",
     "register_fusion_rule",
     "register_isa",
     "rms_norm",
