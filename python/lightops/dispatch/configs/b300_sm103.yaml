@@ -31,8 +31,8 @@ ops:
     fallback: triton
 
   dsa_indexer_topk:
-    default: cuda
-    fallback: reference
+    default: triton
+    fallback: cuda
 
   dsa_sparse_mla_prefill:
     prefill: triton

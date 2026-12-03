@@ -230,3 +230,153 @@ def dsa_sparse_mla_prefill_triton(
     return dsa_sparse_mla_decode_triton(
         q_absorbed, kv_cache, topk_indices, sm_scale=sm_scale, workspace=workspace, out=out
     )
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _dsa_indexer_mqa_logits_tc_kernel(
+        q_ptr,           # [B, H, D] bf16
+        k_cache_ptr,     # [num_pages, PAGE_SIZE, D] bf16
+        w_ptr,           # [B, H] fp32/bf16
+        block_table_ptr, # [B, max_pages] int32
+        seq_lens_ptr,    # [B] int32
+        out_scores_ptr,  # [B, max_seq_len] fp32
+        max_pages,
+        max_seq_len,
+        H: tl.constexpr,
+        H_PAD: tl.constexpr,
+        D: tl.constexpr,
+        PAGE_SIZE: tl.constexpr,
+        PAGES_PER_CTA: tl.constexpr,
+    ):
+        pid_pg = tl.program_id(0)
+        pid_b = tl.program_id(1)
+
+        seq_len = tl.load(seq_lens_ptr + pid_b)
+        first_tok = pid_pg * PAGES_PER_CTA * PAGE_SIZE
+        offs_p = tl.arange(0, PAGE_SIZE)
+
+        # Fast path: entire CTA block is past seq_len -> just pad -inf where < max_seq_len
+        if first_tok >= seq_len:
+            neg_inf = tl.full([PAGE_SIZE], -float("inf"), dtype=tl.float32)
+            for p_off in tl.static_range(PAGES_PER_CTA):
+                t_idx = (pid_pg * PAGES_PER_CTA + p_off) * PAGE_SIZE + offs_p
+                tl.store(
+                    out_scores_ptr + pid_b * max_seq_len + t_idx,
+                    neg_inf,
+                    mask=t_idx < max_seq_len,
+                )
+            return
+
+        offs_h = tl.arange(0, H_PAD)
+        offs_d = tl.arange(0, D)
+        h_mask = offs_h < H
+
+        # Load Q [H_PAD, D] bf16 and weights [H_PAD] fp32 ONCE per CTA
+        q_base = q_ptr + pid_b * H * D
+        q = tl.load(
+            q_base + offs_h[:, None] * D + offs_d[None, :],
+            mask=h_mask[:, None],
+            other=0.0,
+        ).to(tl.bfloat16)
+        w = tl.load(w_ptr + pid_b * H + offs_h, mask=h_mask, other=0.0).to(tl.float32)
+
+        bt_base = block_table_ptr + pid_b * max_pages
+        out_base = out_scores_ptr + pid_b * max_seq_len
+        neg_inf = tl.full([PAGE_SIZE], -float("inf"), dtype=tl.float32)
+
+        for p_off in tl.static_range(PAGES_PER_CTA):
+            page_idx = pid_pg * PAGES_PER_CTA + p_off
+            tok_start = page_idx * PAGE_SIZE
+            t_idx = tok_start + offs_p
+            if tok_start < seq_len and page_idx < max_pages:
+                phys_page = tl.load(bt_base + page_idx).to(tl.int64)
+                k_base = k_cache_ptr + phys_page * PAGE_SIZE * D
+                # Contiguous [PAGE_SIZE, D] load -> zero gather!
+                k = tl.load(k_base + offs_p[:, None] * D + offs_d[None, :]).to(tl.bfloat16)
+                # Blackwell BF16 Tensor Core MMA: [H_PAD, D] @ [D, PAGE_SIZE] -> [H_PAD, PAGE_SIZE] fp32
+                dots = tl.dot(q, tl.trans(k), out_dtype=tl.float32)
+                # ReLU + head-weighted sum across H
+                s = tl.sum(tl.maximum(dots, 0.0) * w[:, None], axis=0)
+                s = tl.where(t_idx < seq_len, s, -float("inf"))
+                tl.store(out_base + t_idx, s, mask=t_idx < max_seq_len)
+            elif tok_start < max_seq_len:
+                tl.store(out_base + t_idx, neg_inf, mask=t_idx < max_seq_len)
+
+
+@register_kernel(
+    op="dsa_indexer_topk",
+    backend="triton",
+    arches=("sm103", "sm100", "sm90"),
+    dtypes=("bf16",),
+    phases=("prefill", "decode", "verify"),
+    priority=98,
+    graph_safe=True,
+    source="LightOps native Triton Tensor Core Indexer MQA Logits + CUDA float4 Radix-TopK",
+)
+def dsa_indexer_topk_triton(
+    q_idx: torch.Tensor,
+    k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    topk: int = 2048,
+    max_seq_len: int | None = None,
+    workspace: object | None = None,
+    out_slots: torch.Tensor | None = None,
+) -> torch.Tensor:
+    import lightops._lightops_C  # noqa: F401
+
+    b_sz, h_idx, d_idx = q_idx.shape
+    page_size = k_cache.shape[1]
+    max_pages = block_table.shape[1]
+    if max_seq_len is None:
+        max_seq_len = max_pages * page_size
+    max_seq_len = max(max_seq_len, topk)
+
+    if workspace is not None and hasattr(workspace, "slice"):
+        scores = workspace.slice((b_sz, max_seq_len), torch.float32)
+    else:
+        scores = torch.empty((b_sz, max_seq_len), dtype=torch.float32, device=q_idx.device)
+
+    is_pow2_d = (d_idx & (d_idx - 1)) == 0 and d_idx >= 16
+    is_pow2_p = (page_size & (page_size - 1)) == 0 and page_size >= 16
+
+    if _HAS_TRITON and is_pow2_d and is_pow2_p and q_idx.dtype == torch.bfloat16 and k_cache.dtype == torch.bfloat16:
+        h_pad = max(16, triton.next_power_of_2(h_idx))
+        pages_per_cta = 4 if (b_sz * max_pages >= 256) else 1
+        grid_pg = triton.cdiv(max_pages, pages_per_cta)
+        _dsa_indexer_mqa_logits_tc_kernel[(grid_pg, b_sz)](
+            q_idx,
+            k_cache,
+            weights,
+            block_table,
+            seq_lens,
+            scores,
+            max_pages,
+            max_seq_len,
+            H=h_idx,
+            H_PAD=h_pad,
+            D=d_idx,
+            PAGE_SIZE=page_size,
+            PAGES_PER_CTA=pages_per_cta,
+            num_warps=4,
+            num_stages=2,
+        )
+    else:
+        torch.ops._lightops_C.dsa_indexer_mqa_logits(
+            q_idx, k_cache, weights, block_table, seq_lens, scores
+        )
+
+    if out_slots is None:
+        out_slots = torch.empty((b_sz, topk), dtype=torch.int32, device=q_idx.device)
+
+    if max_seq_len <= topk:
+        torch.ops._lightops_C.dsa_fill_all_slots(block_table, seq_lens, out_slots, page_size)
+    else:
+        torch.ops._lightops_C.dsa_radix_topk_to_slots(
+            scores, block_table, seq_lens, out_slots, page_size
+        )
+    return out_slots
