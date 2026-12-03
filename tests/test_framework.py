@@ -153,3 +153,23 @@ def test_mhc4_pre_and_post_reference() -> None:
 
     out_res = lightops.ops.mhc4_post_expand(res, branch, post_mix, comb_mix, backend="reference")
     assert out_res.shape == (m, 4, h) and out_res.dtype == torch.bfloat16
+
+
+def test_fp8_block_gemm_reference() -> None:
+    torch.manual_seed(0)
+    m, n, k = 8, 256, 256
+    a_f = torch.randn(m, k, dtype=torch.bfloat16)
+    b_f = torch.randn(n, k, dtype=torch.bfloat16)
+    a_g = a_f.float().view(m, k // 128, 128)
+    a_s = a_g.abs().amax(dim=-1).clamp(min=1e-12) / 448.0
+    a = (a_g / a_s.unsqueeze(-1)).clamp(-448.0, 448.0).view(m, k).to(torch.float8_e4m3fn)
+
+    b_g = b_f.float().view(n // 128, 128, k // 128, 128)
+    b_s = b_g.abs().amax(dim=(1, 3)).clamp(min=1e-12) / 448.0
+    b = (b_g / b_s.unsqueeze(1).unsqueeze(-1)).clamp(-448.0, 448.0).view(n, k).to(torch.float8_e4m3fn)
+
+    y = lightops.ops.fp8_block_gemm(a, a_s, b, b_s, backend="reference")
+    assert y.shape == (m, n) and y.dtype == torch.bfloat16
+    y_ideal = (a_f.float() @ b_f.float().t()).to(torch.bfloat16)
+    cos = torch.nn.functional.cosine_similarity(y.float().flatten(), y_ideal.float().flatten(), dim=0).item()
+    assert cos > 0.998

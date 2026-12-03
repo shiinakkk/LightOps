@@ -9,6 +9,7 @@ from lightops.ops.fusion_rules import (
     list_fusion_rules,
     register_fusion_rule,
 )
+from lightops.ops.gemm import fp8_block_gemm
 from lightops.ops.isa import OpISASpec, find_fused_op, get_isa, list_isa, register_isa
 from lightops.ops.norm_residual import (
     mhc4_post_expand,
@@ -24,6 +25,7 @@ __all__ = [
     "bf16_gemm",
     "embedding",
     "find_fused_op",
+    "fp8_block_gemm",
     "get_fusion_rule",
     "get_isa",
     "list_fusion_rules",

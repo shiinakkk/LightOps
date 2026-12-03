@@ -36,6 +36,28 @@ void mhc4_norm_fp8_quant_cuda(
 );
 #endif
 
+#ifdef LIGHTOPS_HAS_gemm
+void fp8_block_gemm_decode_cuda(
+    const torch::Tensor& a,
+    const torch::Tensor& a_scale,
+    const torch::Tensor& b,
+    const torch::Tensor& b_scale,
+    torch::Tensor& out
+);
+void pack_sf_ue8m0_cuda(
+    const torch::Tensor& scale,
+    torch::Tensor& out_packed,
+    bool is_b_128x128
+);
+void fp8_block_gemm_sm100_cuda(
+    const torch::Tensor& a,
+    const torch::Tensor& sfa_packed,
+    const torch::Tensor& b,
+    const torch::Tensor& sfb_packed,
+    torch::Tensor& out
+);
+#endif
+
 }  // namespace lightops
 
 TORCH_LIBRARY(_lightops_C, m) {
@@ -44,6 +66,11 @@ TORCH_LIBRARY(_lightops_C, m) {
     m.def("mhc4_post_expand(Tensor residual, Tensor branch_out, Tensor post_mix, Tensor comb_mix, Tensor(a!) out_residual) -> ()");
     m.def("mhc4_pre_norm_fp8_quant(Tensor residual, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, Tensor norm_weight, Tensor(a!) scratch, Tensor(b!) y_bf16, Tensor(c!) post_mix, Tensor(d!) comb_mix, Tensor? y_fp8, Tensor? y_scale, float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float post_mult, int sinkhorn_iters, float norm_eps) -> ()");
 #endif
+#ifdef LIGHTOPS_HAS_gemm
+    m.def("fp8_block_gemm_decode(Tensor a, Tensor a_scale, Tensor b, Tensor b_scale, Tensor(a!) out) -> ()");
+    m.def("pack_sf_ue8m0(Tensor scale, Tensor(a!) out_packed, bool is_b_128x128) -> ()");
+    m.def("fp8_block_gemm_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor(a!) out) -> ()");
+#endif
 }
 
 TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
@@ -51,6 +78,11 @@ TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
     m.impl("silu_and_mul_fp8_quant", &lightops::silu_and_mul_fp8_quant_cuda);
     m.impl("mhc4_post_expand", &lightops::mhc4_post_cuda);
     m.impl("mhc4_pre_norm_fp8_quant", &lightops::mhc4_norm_fp8_quant_cuda);
+#endif
+#ifdef LIGHTOPS_HAS_gemm
+    m.impl("fp8_block_gemm_decode", &lightops::fp8_block_gemm_decode_cuda);
+    m.impl("pack_sf_ue8m0", &lightops::pack_sf_ue8m0_cuda);
+    m.impl("fp8_block_gemm_sm100", &lightops::fp8_block_gemm_sm100_cuda);
 #endif
 }
 

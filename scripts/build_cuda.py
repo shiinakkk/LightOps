@@ -21,6 +21,10 @@ MODULE_SOURCES: dict[str, list[str]] = {
         "csrc/kernels/norm_residual/silu_and_mul_fp8_quant.cu",
         "csrc/kernels/norm_residual/mhc4.cu",
     ],
+    "gemm": [
+        "csrc/kernels/gemm/fp8_block_gemm_decode.cu",
+        "csrc/kernels/gemm/fp8_block_gemm_sm100.cu",
+    ],
 }
 
 
@@ -37,6 +41,15 @@ def main() -> None:
 
     root = Path(__file__).resolve().parent.parent
     os.chdir(root)
+
+    # Ensure torch.utils.cpp_extension emits architecture-accelerated target (e.g., sm_103a)
+    # required for Blackwell tcgen05 instructions instead of stripping the 'a' suffix.
+    if args.arch == "sm_103a":
+        os.environ["TORCH_CUDA_ARCH_LIST"] = "10.3a"
+    elif args.arch == "sm_100a":
+        os.environ["TORCH_CUDA_ARCH_LIST"] = "10.0a"
+    elif args.arch == "sm_90a":
+        os.environ["TORCH_CUDA_ARCH_LIST"] = "9.0a"
 
     selected = (
         list(MODULE_SOURCES.keys())
@@ -55,6 +68,7 @@ def main() -> None:
     build_dir = root / "build"
     build_dir.mkdir(parents=True, exist_ok=True)
 
+    arch_suffix = args.arch.removeprefix("sm_")
     load(
         name="_lightops_C",
         sources=sources,
@@ -64,9 +78,10 @@ def main() -> None:
             "-O3",
             "-std=c++17",
             "--use_fast_math",
-            f"-arch={args.arch}",
+            f"-gencode=arch=compute_{arch_suffix},code={args.arch}",
             *defines,
         ],
+        extra_ldflags=["-lcuda"],
         build_directory=str(build_dir),
         verbose=args.verbose,
     )

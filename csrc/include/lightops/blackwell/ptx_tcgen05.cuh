@@ -1,0 +1,208 @@
+#pragma once
+
+#include <cstdint>
+#include "lightops/blackwell/ptx_tma.cuh"
+
+namespace lightops::blackwell {
+
+// SM100 / SM103 (Blackwell) UMMA Shared Memory Descriptor (64-bit)
+// Layout type encoding (PTX ISA 8.7+):
+//   0 = SWIZZLE_NONE, 1 = SWIZZLE_128B_ATOM_32B, 2 = SWIZZLE_128B, 4 = SWIZZLE_64B, 6 = SWIZZLE_32B
+enum class UmmaSwizzle : uint8_t {
+    NONE = 0,
+    SWIZZLE_128B_BASE32B = 1,
+    SWIZZLE_128B = 2,
+    SWIZZLE_64B = 4,
+    SWIZZLE_32B = 6,
+};
+
+__device__ __forceinline__ uint64_t make_umma_smem_desc(
+    const void* smem_ptr,
+    uint32_t lbo_bytes,
+    uint32_t sbo_bytes,
+    UmmaSwizzle swizzle = UmmaSwizzle::SWIZZLE_128B
+) {
+    uint64_t addr = static_cast<uint64_t>(smem_ptr_to_u32(smem_ptr) >> 4) & 0x3fffULL;
+    uint64_t lbo = static_cast<uint64_t>(lbo_bytes >> 4) & 0x3fffULL;
+    uint64_t sbo = static_cast<uint64_t>(sbo_bytes >> 4) & 0x3fffULL;
+    uint64_t version = 1ULL;  // SM100+ descriptor version
+    uint64_t layout = static_cast<uint64_t>(swizzle) & 0x7ULL;
+    return addr | (lbo << 16) | (sbo << 32) | (version << 46) | (layout << 61);
+}
+
+// SM100 / SM103 Block-Scaled MXF8 Instruction Descriptor (32-bit)
+// A=E4M3 (0), B=E4M3 (0), K-major A & B (0,0), Scale=UE8M0 (1 << 23), K=32 (0)
+__device__ __host__ __forceinline__ constexpr uint32_t make_umma_idesc_mxf8(
+    uint32_t M,
+    uint32_t N,
+    uint32_t a_sf_id,
+    uint32_t b_sf_id
+) {
+    return ((b_sf_id & 3u) << 4)
+         | (((N >> 3) & 0x3fu) << 17)
+         | (1u << 23)
+         | (((M >> 4) & 0x1fu) << 24)
+         | ((a_sf_id & 3u) << 29);
+}
+
+__device__ __forceinline__ bool elect_one_sync() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    uint32_t pred = 0;
+    asm volatile(
+        "{\n"
+        ".reg .pred p;\n"
+        "elect.sync _|p, 0xffffffff;\n"
+        "selp.b32 %0, 1, 0, p;\n"
+        "}\n"
+        : "=r"(pred)
+    );
+    return pred != 0;
+#else
+    return (threadIdx.x & 31) == 0;
+#endif
+}
+
+// SMEM descriptor for tcgen05.cp (UTCCP): SWIZZLE_NONE, SBO = 8 * 16 = 128B, LBO = 0
+__device__ __forceinline__ uint64_t make_utccp_sf_desc(const void* smem_ptr) {
+    return make_umma_smem_desc(smem_ptr, 0, 128, UmmaSwizzle::NONE);
+}
+
+// Allocate / deallocate Tensor Memory (TMEM) columns for 1-SM CTA group (Blackwell tcgen05)
+__device__ __forceinline__ void tmem_alloc_1sm(uint32_t* smem_tmem_addr, uint32_t num_cols) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    uint32_t dst = smem_ptr_to_u32(smem_tmem_addr);
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;\n"
+                 :: "r"(dst), "r"(num_cols) : "memory");
+#endif
+}
+
+__device__ __forceinline__ void tmem_dealloc_1sm(uint32_t tmem_addr, uint32_t num_cols) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;\n"
+                 :: "r"(tmem_addr), "r"(num_cols) : "memory");
+#endif
+}
+
+__device__ __forceinline__ void tmem_relinquish_alloc_permit_1sm() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;\n" ::: "memory");
+#endif
+}
+
+// Copy scale factors from SMEM into TMEM (UTCCP: 32x128b x 4 warps = 128 x 32b = 4 UE8M0 bytes/row)
+__device__ __forceinline__ void tcgen05_cp_sf_1sm(uint32_t tmem_col, uint64_t smem_sf_desc) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile("tcgen05.cp.cta_group::1.32x128b.warpx4 [%0], %1;\n"
+                 :: "r"(tmem_col), "l"(smem_sf_desc) : "memory");
+#endif
+}
+
+// Block-scaled FP8/FP6/FP4 UMMA (1-SM CTA group)
+__device__ __forceinline__ void tcgen05_mma_mxf8_1sm(
+    uint32_t tmem_c,
+    uint64_t desc_a,
+    uint64_t desc_b,
+    uint32_t idesc,
+    uint32_t tmem_sfa,
+    uint32_t tmem_sfb,
+    uint32_t accum_enable
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile(
+        "{\n\t"
+        ".reg .pred p;\n\t"
+        "setp.ne.b32 p, %6, 0;\n\t"
+        "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0], %1, %2, %3, [%4], [%5], p;\n\t"
+        "}\n"
+        :: "r"(tmem_c), "l"(desc_a), "l"(desc_b), "r"(idesc),
+           "r"(tmem_sfa), "r"(tmem_sfb), "r"(accum_enable)
+        : "memory"
+    );
+#endif
+}
+
+// Commit pending tcgen05 operations to an mbarrier
+__device__ __forceinline__ void tcgen05_commit_1sm(uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    uint32_t addr = smem_ptr_to_u32(bar);
+    asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];\n"
+                 :: "r"(addr) : "memory");
+#endif
+}
+
+__device__ __forceinline__ void tcgen05_wait_ld() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile("tcgen05.wait::ld.sync.aligned;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void tcgen05_fence_after_thread_sync() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void tcgen05_fence_before_thread_sync() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile("tcgen05.fence::before_thread_sync;\n" ::: "memory");
+#endif
+}
+
+// Load 8 FP32 accumulator registers from TMEM (32dp32b x8)
+__device__ __forceinline__ void tmem_ld_32x32b_x8(
+    uint32_t tmem_addr,
+    float& r0, float& r1, float& r2, float& r3,
+    float& r4, float& r5, float& r6, float& r7
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile(
+        "tcgen05.ld.sync.aligned.32x32b.x8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+        : "=f"(r0), "=f"(r1), "=f"(r2), "=f"(r3),
+          "=f"(r4), "=f"(r5), "=f"(r6), "=f"(r7)
+        : "r"(tmem_addr)
+    );
+#endif
+}
+
+// Load 16 FP32 accumulator registers from TMEM (32dp32b x16)
+__device__ __forceinline__ void tmem_ld_32x32b_x16(
+    uint32_t tmem_addr,
+    float (&r)[16]
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile(
+        "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];\n"
+        : "=f"(r[0]), "=f"(r[1]), "=f"(r[2]), "=f"(r[3]),
+          "=f"(r[4]), "=f"(r[5]), "=f"(r[6]), "=f"(r[7]),
+          "=f"(r[8]), "=f"(r[9]), "=f"(r[10]), "=f"(r[11]),
+          "=f"(r[12]), "=f"(r[13]), "=f"(r[14]), "=f"(r[15])
+        : "r"(tmem_addr)
+    );
+#endif
+}
+
+// Load 32 FP32 accumulator registers from TMEM (32dp32b x32)
+__device__ __forceinline__ void tmem_ld_32x32b_x32(
+    uint32_t tmem_addr,
+    float (&r)[32]
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile(
+        "tcgen05.ld.sync.aligned.32x32b.x32.b32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+        "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, [%32];\n"
+        : "=f"(r[0]), "=f"(r[1]), "=f"(r[2]), "=f"(r[3]),
+          "=f"(r[4]), "=f"(r[5]), "=f"(r[6]), "=f"(r[7]),
+          "=f"(r[8]), "=f"(r[9]), "=f"(r[10]), "=f"(r[11]),
+          "=f"(r[12]), "=f"(r[13]), "=f"(r[14]), "=f"(r[15]),
+          "=f"(r[16]), "=f"(r[17]), "=f"(r[18]), "=f"(r[19]),
+          "=f"(r[20]), "=f"(r[21]), "=f"(r[22]), "=f"(r[23]),
+          "=f"(r[24]), "=f"(r[25]), "=f"(r[26]), "=f"(r[27]),
+          "=f"(r[28]), "=f"(r[29]), "=f"(r[30]), "=f"(r[31])
+        : "r"(tmem_addr)
+    );
+#endif
+}
+
+}  // namespace lightops::blackwell

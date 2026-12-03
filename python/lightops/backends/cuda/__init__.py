@@ -1,1 +1,1 @@
-from lightops.backends.cuda import norm_residual  # noqa: F401
+from lightops.backends.cuda import gemm, norm_residual  # noqa: F401
