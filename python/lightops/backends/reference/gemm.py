@@ -98,6 +98,7 @@ def fp8_grouped_gemm_masked_ref(
     b: torch.Tensor,
     b_scale: torch.Tensor,
     masked_m: torch.Tensor,
+    expected_m: int = 8,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Golden reference for MoE decode masked grouped FP8 GEMM."""

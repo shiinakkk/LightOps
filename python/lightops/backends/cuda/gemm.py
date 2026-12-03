@@ -117,6 +117,7 @@ def fp8_grouped_gemm_masked_cuda(
     b: torch.Tensor,
     b_scale: torch.Tensor,
     masked_m: torch.Tensor,
+    expected_m: int = 8,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     import lightops._lightops_C  # noqa: F401
@@ -142,6 +143,6 @@ def fp8_grouped_gemm_masked_cuda(
         torch.ops._lightops_C.pack_sf_ue8m0(b_scale, sfb_packed, True)
 
     torch.ops._lightops_C.fp8_grouped_gemm_masked_sm100(
-        a, sfa_packed, b, sfb_packed, masked_m, out
+        a, sfa_packed, b, sfb_packed, masked_m, out, int(expected_m)
     )
     return out

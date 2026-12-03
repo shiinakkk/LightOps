@@ -70,7 +70,8 @@ void fp8_grouped_gemm_masked_sm100_cuda(
     const torch::Tensor& b,
     const torch::Tensor& sfb_packed,
     const torch::Tensor& masked_m,
-    torch::Tensor& out
+    torch::Tensor& out,
+    int64_t expected_m
 );
 #endif
 
@@ -87,7 +88,7 @@ TORCH_LIBRARY(_lightops_C, m) {
     m.def("pack_sf_ue8m0(Tensor scale, Tensor(a!) out_packed, bool is_b_128x128) -> ()");
     m.def("fp8_block_gemm_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor(a!) out) -> ()");
     m.def("fp8_grouped_gemm_contiguous_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor m_indices, Tensor(a!) out) -> ()");
-    m.def("fp8_grouped_gemm_masked_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor masked_m, Tensor(a!) out) -> ()");
+    m.def("fp8_grouped_gemm_masked_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor masked_m, Tensor(a!) out, int expected_m) -> ()");
 #endif
 }
 

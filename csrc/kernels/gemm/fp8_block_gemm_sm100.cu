@@ -1,4 +1,5 @@
 #include "lightops/common.h"
+#include "lightops/warp_reduce.cuh"
 #include "lightops/blackwell/ptx_tcgen05.cuh"
 #include "lightops/blackwell/ptx_tma.cuh"
 #include "lightops/blackwell/ue8m0.cuh"
@@ -740,6 +741,134 @@ fp8_grouped_gemm_masked_swap_ab_kernel(
 #endif
 }
 
+// ============================================================================
+// 4. Tiny-M Decode GroupedMasked Kernel (expected_m <= 2, e.g., conc=1 active=8 m=1)
+//    Saturates ALL 148 B300 SMs even when only 8 of 288 experts are active!
+//    - 4 warps/block (128 threads), 2 output rows/warp = 8 rows/block
+//    - 8 lanes x 16 FP8 bytes (uint4) = 128 FP8 elems = 1 scale block; 4 k-grps/warp = 512 K/step
+//    - Reads UE8M0 scales directly from sfa_packed/sfb_packed (zero extra format, 100% CUDA Graph safe!)
+// ============================================================================
+__global__ void fp8_grouped_gemm_masked_decode_kernel(
+    const __nv_fp8_e4m3* __restrict__ A,         // [G, M_max, K]
+    const uint32_t* __restrict__ sfa_packed,     // [K_sf, G * M_max]
+    const __nv_fp8_e4m3* __restrict__ B,         // [G, N, K]
+    const uint32_t* __restrict__ sfb_packed,     // [K_sf, G * N]
+    const int32_t* __restrict__ masked_m,        // [G]
+    __nv_bfloat16* __restrict__ C,               // [G, M_max, N]
+    uint32_t G,
+    uint32_t M_max,
+    uint32_t N,
+    uint32_t K
+) {
+    constexpr uint32_t WARPS_PER_BLK = 4;
+    constexpr uint32_t ROWS_PER_WARP = 2;
+    constexpr uint32_t ROWS_PER_BLK = WARPS_PER_BLK * ROWS_PER_WARP;  // 8
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31;
+    const uint32_t lane_in_blk = lane & 7;  // 0..7 (16 FP8 bytes each = 128 elems)
+    const uint32_t k_grp = lane >> 3;       // 0..3 (4 K-blocks = 512 elems per step)
+
+    const uint32_t num_n_tiles = N / ROWS_PER_BLK;
+    const uint32_t K_blocks = K >> 7;
+    const uint32_t K_vec = K >> 4;
+    const uint64_t GM = static_cast<uint64_t>(G) * M_max;
+    const uint64_t GN = static_cast<uint64_t>(G) * N;
+
+    const uint4* A_u4 = reinterpret_cast<const uint4*>(A);
+    const uint4* B_u4 = reinterpret_cast<const uint4*>(B);
+
+    // Deterministic persistent active-(g, m, n_tile) walker across all CTAs
+    uint32_t next_tile = blockIdx.x;
+    uint32_t cur_start = 0;
+
+    for (uint32_t g = 0; g < G; ++g) {
+        const uint32_t gm = static_cast<uint32_t>(masked_m[g]);
+        if (gm == 0u) continue;
+        const uint32_t g_tiles = gm * num_n_tiles;
+        const uint32_t cur_end = cur_start + g_tiles;
+
+        while (next_tile < cur_end) {
+            const uint32_t local = next_tile - cur_start;
+            const uint32_t m = local / num_n_tiles;
+            const uint32_t n_tile = local % num_n_tiles;
+            next_tile += gridDim.x;
+
+            const uint32_t n_base = n_tile * ROWS_PER_BLK + wid * ROWS_PER_WARP;
+            const uint64_t a_row = static_cast<uint64_t>(g) * M_max + m;
+            const uint64_t b_row0 = static_cast<uint64_t>(g) * N + n_base;
+
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+
+            for (uint32_t kb = k_grp; kb < K_blocks; kb += 4) {
+                const uint32_t vec_off = (kb << 3) + lane_in_blk;
+                const uint32_t ks = kb >> 2;
+                const uint32_t shift = (kb & 3u) * 8u;
+
+                const uint32_t pa = sfa_packed[ks * GM + a_row];
+                const uint32_t pb = sfb_packed[ks * GN + b_row0];
+                const float scale = ue8m0_to_fp32((pa >> shift) & 0xffu) *
+                                    ue8m0_to_fp32((pb >> shift) & 0xffu);
+
+                uint4 av = A_u4[a_row * K_vec + vec_off];
+                uint4 bv0 = B_u4[(b_row0 + 0) * K_vec + vec_off];
+                uint4 bv1 = B_u4[(b_row0 + 1) * K_vec + vec_off];
+
+                const uint32_t* a32 = reinterpret_cast<const uint32_t*>(&av);
+                const uint32_t* b0_32 = reinterpret_cast<const uint32_t*>(&bv0);
+                const uint32_t* b1_32 = reinterpret_cast<const uint32_t*>(&bv1);
+
+                float dot0 = 0.0f;
+                float dot1 = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    uint32_t ap = a32[w];
+                    uint32_t bp0 = b0_32[w];
+                    uint32_t bp1 = b1_32[w];
+
+                    __half2 ah0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(ap & 0xffffu), __NV_E4M3);
+                    __half2 ah1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(ap >> 16), __NV_E4M3);
+                    float2 af0 = __half22float2(ah0);
+                    float2 af1 = __half22float2(ah1);
+
+                    __half2 b0h0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(bp0 & 0xffffu), __NV_E4M3);
+                    __half2 b0h1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(bp0 >> 16), __NV_E4M3);
+                    float2 b0f0 = __half22float2(b0h0);
+                    float2 b0f1 = __half22float2(b0h1);
+
+                    __half2 b1h0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(bp1 & 0xffffu), __NV_E4M3);
+                    __half2 b1h1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(bp1 >> 16), __NV_E4M3);
+                    float2 b1f0 = __half22float2(b1h0);
+                    float2 b1f1 = __half22float2(b1h1);
+
+                    dot0 = fmaf(af0.x, b0f0.x, dot0);
+                    dot0 = fmaf(af0.y, b0f0.y, dot0);
+                    dot0 = fmaf(af1.x, b0f1.x, dot0);
+                    dot0 = fmaf(af1.y, b0f1.y, dot0);
+
+                    dot1 = fmaf(af0.x, b1f0.x, dot1);
+                    dot1 = fmaf(af0.y, b1f0.y, dot1);
+                    dot1 = fmaf(af1.x, b1f1.x, dot1);
+                    dot1 = fmaf(af1.y, b1f1.y, dot1);
+                }
+
+                acc0 = fmaf(dot0, scale, acc0);
+                acc1 = fmaf(dot1, scale, acc1);
+            }
+
+            float sum0 = warp_reduce_sum(acc0);
+            float sum1 = warp_reduce_sum(acc1);
+            if (lane == 0) {
+                C[a_row * N + n_base + 0] = __float2bfloat16_rn(sum0);
+                C[a_row * N + n_base + 1] = __float2bfloat16_rn(sum1);
+            }
+        }
+        cur_start = cur_end;
+    }
+}
+
 inline CUtensorMap make_tma_2d_fp8_swizzle128(
     const void* gmem_ptr, uint64_t dim_x_inner, uint64_t dim_y_outer, uint32_t box_x, uint32_t box_y
 ) {
@@ -958,12 +1087,13 @@ void fp8_grouped_gemm_contiguous_sm100_cuda(
 }
 
 void fp8_grouped_gemm_masked_sm100_cuda(
-    const torch::Tensor& a,          // [G, M_max, K] FP8 (M_max % 128 == 0)
+    const torch::Tensor& a,          // [G, M_max, K] FP8 (M_max % 16 == 0)
     const torch::Tensor& sfa_packed, // [K_sf, G * M_max] int32
     const torch::Tensor& b,          // [G, N, K] FP8
     const torch::Tensor& sfb_packed, // [K_sf, G * N] int32
     const torch::Tensor& masked_m,   // [G] int32
-    torch::Tensor& out               // [G, M_max, N] BF16
+    torch::Tensor& out,              // [G, M_max, N] BF16
+    int64_t expected_m
 ) {
     LIGHTOPS_CHECK_INPUT(a);
     LIGHTOPS_CHECK_INPUT(sfa_packed);
@@ -980,10 +1110,29 @@ void fp8_grouped_gemm_masked_sm100_cuda(
                 "GroupedMasked requires M_max % 16 == 0 and N, K divisible by 128");
     if (G == 0 || M_max == 0) return;
 
+    const int dev = a.get_device();
+    int num_sms = 148;
+    cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev);
+
+    // Ultra-low-latency conc=1 / tiny-m decode path: saturates all 148 B300 SMs even at active=8, m=1!
+    if (expected_m <= 2) {
+        const uint32_t grid_x = static_cast<uint32_t>(num_sms) * 4u;
+        fp8_grouped_gemm_masked_decode_kernel<<<grid_x, 128, 0, get_current_cuda_stream()>>>(
+            reinterpret_cast<const __nv_fp8_e4m3*>(a.data_ptr<at::Float8_e4m3fn>()),
+            reinterpret_cast<const uint32_t*>(sfa_packed.data_ptr<int32_t>()),
+            reinterpret_cast<const __nv_fp8_e4m3*>(b.data_ptr<at::Float8_e4m3fn>()),
+            reinterpret_cast<const uint32_t*>(sfb_packed.data_ptr<int32_t>()),
+            masked_m.data_ptr<int32_t>(),
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+            G, M_max, N, K
+        );
+        LIGHTOPS_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     const uint64_t K_sf = static_cast<uint64_t>(sfa_packed.size(0));
     const uint64_t GM = static_cast<uint64_t>(G) * M_max;
     const uint64_t GN = static_cast<uint64_t>(G) * N;
-    const int dev = a.get_device();
 
     // Swap-AB (BM=16, BN=128, 10 stages): 8x less A traffic + 64x less C traffic for decode MoE!
     constexpr uint32_t BM_SWAP = 16;
@@ -1006,8 +1155,6 @@ void fp8_grouped_gemm_masked_sm100_cuda(
         configured_swap = true;
     }
 
-    int num_sms = 148;
-    cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev);
     fp8_grouped_gemm_masked_swap_ab_kernel<BM_SWAP, NUM_STAGES_SWAP>
         <<<static_cast<uint32_t>(num_sms), 256, sizeof(SmemSwap), get_current_cuda_stream()>>>(
             tma_a, tma_b, tma_sfa, tma_sfb, tma_c, masked_m.data_ptr<int32_t>(), M_max, N, K, G
