@@ -458,6 +458,288 @@ fp8_block_gemm_sm100_kernel(
 #endif
 }
 
+// ============================================================================
+// 3. Swap-AB Blackwell tcgen05 GroupedMasked Kernel (BM=16, BN=128, 10 stages)
+//    Computes C^T[128, 16] = B[128, 128] @ A[16, 128]^T using UMMA_M=128, UMMA_N=16:
+//    - 8x smaller A TMA load (2 KB vs 16 KB per stage)
+//    - 10-stage TMA ring pipeline (198 KB SMEM)
+//    - Only 64 TMEM cols (2x16 accum + 4 SFB + 4 SFA)
+//    - Single tmem_ld_32x32b_x16 + single 4 KB TMA 2D store per tile!
+// ============================================================================
+template <uint32_t BM_SWAP, uint32_t NUM_STAGES>
+struct __align__(1024) Sm100SwapAbSmem {
+    static constexpr uint32_t BN_SWAP = 128;
+    static constexpr uint32_t SMEM_B_STAGE = BN_SWAP * BK;        // 16384 B
+    static constexpr uint32_t SMEM_A_STAGE = BM_SWAP * BK;        // 2048 B for BM=16
+    static constexpr uint32_t SMEM_SFB_STAGE = 128 * sizeof(uint32_t);      // 512 B
+    static constexpr uint32_t SMEM_SFA_STAGE = BM_SWAP * sizeof(uint32_t);  // 64 B for BM=16
+
+    // Double-buffered transposed output staging: 2 x 16 x 128 BF16 = 8 KB
+    __nv_bfloat16 cd[NUM_TMA_STORE_BUFS][BM_SWAP][BN_SWAP];
+    uint8_t b[NUM_STAGES][SMEM_B_STAGE];
+    uint8_t a[NUM_STAGES][SMEM_A_STAGE];
+    uint32_t sfb[NUM_STAGES][128];
+    uint32_t sfa[NUM_STAGES][128];  // padded to 128 u32 for UTCCP warp transpose
+    uint64_t full_bar[NUM_STAGES];
+    uint64_t sf_ready_bar[NUM_STAGES];
+    uint64_t empty_bar[NUM_STAGES];
+    uint64_t tmem_full_bar[NUM_EPI_STAGES];
+    uint64_t tmem_empty_bar[NUM_EPI_STAGES];
+    uint32_t tmem_base_addr;
+};
+
+template <uint32_t BM_SWAP>
+struct MaskedSwapAbScheduler {
+    static constexpr uint32_t BN_SWAP = 128;
+    uint32_t M_max;
+    uint32_t N;
+    uint32_t G;
+    uint32_t num_n_blocks;
+    const int32_t* masked_m;
+    uint32_t next_tile;
+    uint32_t cur_g;
+    uint32_t cur_g_start;
+    uint32_t cur_g_end;
+
+    __device__ __forceinline__ MaskedSwapAbScheduler(
+        uint32_t M_max_, uint32_t N_, uint32_t G_, const int32_t* masked_m_
+    ) : M_max(M_max_), N(N_), G(G_), num_n_blocks(N_ / BN_SWAP), masked_m(masked_m_),
+        next_tile(blockIdx.x), cur_g(0), cur_g_start(0), cur_g_end(0) {
+        if (G > 0) {
+            uint32_t gm = static_cast<uint32_t>(masked_m[0]);
+            cur_g_end = ((gm + BM_SWAP - 1) / BM_SWAP) * num_n_blocks;
+        }
+    }
+
+    __device__ __forceinline__ bool get_next(
+        int32_t& a_m_off, int32_t& b_n_off, int32_t& c_m_off, int32_t& c_n_off
+    ) {
+        while (cur_g < G) {
+            if (next_tile < cur_g_end) {
+                const uint32_t local = next_tile - cur_g_start;
+                const uint32_t m_blk = local / num_n_blocks;
+                const uint32_t n_blk = local % num_n_blocks;
+                next_tile += gridDim.x;
+
+                a_m_off = static_cast<int32_t>(cur_g * M_max + m_blk * BM_SWAP);
+                b_n_off = static_cast<int32_t>(cur_g * N + n_blk * BN_SWAP);
+                c_m_off = a_m_off;
+                c_n_off = static_cast<int32_t>(n_blk * BN_SWAP);
+                return true;
+            }
+            ++cur_g;
+            if (cur_g < G) {
+                cur_g_start = cur_g_end;
+                uint32_t gm = static_cast<uint32_t>(masked_m[cur_g]);
+                cur_g_end = cur_g_start + ((gm + BM_SWAP - 1) / BM_SWAP) * num_n_blocks;
+            }
+        }
+        return false;
+    }
+};
+
+template <uint32_t BM_SWAP, uint32_t NUM_STAGES>
+__global__ void __launch_bounds__(256, 1)
+fp8_grouped_gemm_masked_swap_ab_kernel(
+    const __grid_constant__ CUtensorMap tma_a,
+    const __grid_constant__ CUtensorMap tma_b,
+    const __grid_constant__ CUtensorMap tma_sfa,
+    const __grid_constant__ CUtensorMap tma_sfb,
+    const __grid_constant__ CUtensorMap tma_c,
+    const int32_t* __restrict__ masked_m,
+    uint32_t M_max,
+    uint32_t N,
+    uint32_t K,
+    uint32_t G
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    static_assert(BM_SWAP == 16, "Swap-AB epilogue currently specialized for BM_SWAP == 16");
+    using Smem = Sm100SwapAbSmem<BM_SWAP, NUM_STAGES>;
+    constexpr uint32_t BN_SWAP = Smem::BN_SWAP;  // 128
+    constexpr uint32_t TMEM_ACCUM_COLS = BM_SWAP * NUM_EPI_STAGES;  // 32
+    constexpr uint32_t TMEM_SFB_COL = TMEM_ACCUM_COLS;              // 32 (4 cols)
+    constexpr uint32_t TMEM_SFA_COL = TMEM_ACCUM_COLS + 4;          // 36 (4 cols)
+    constexpr uint32_t TMEM_TOTAL_COLS = 64;
+
+    extern __shared__ __align__(1024) uint8_t raw_smem[];
+    auto& smem = *reinterpret_cast<Smem*>(raw_smem);
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31;
+
+    if (wid == 0 && elect_one_sync()) {
+        prefetch_tma_desc(&tma_a);
+        prefetch_tma_desc(&tma_b);
+        prefetch_tma_desc(&tma_sfa);
+        prefetch_tma_desc(&tma_sfb);
+        prefetch_tma_desc(&tma_c);
+        for (uint32_t s = 0; s < NUM_STAGES; ++s) {
+            mbarrier_init(&smem.full_bar[s], 1);
+            mbarrier_init(&smem.sf_ready_bar[s], 32);
+            mbarrier_init(&smem.empty_bar[s], 1);
+        }
+        for (uint32_t e = 0; e < NUM_EPI_STAGES; ++e) {
+            mbarrier_init(&smem.tmem_full_bar[e], 1);
+            mbarrier_init(&smem.tmem_empty_bar[e], 128);
+        }
+        fence_proxy_async_shared();
+    } else if (wid == 1) {
+        tmem_alloc_1sm(&smem.tmem_base_addr, TMEM_TOTAL_COLS);
+    }
+    __syncthreads();
+
+    const uint32_t num_k_blocks = K / BK;
+    MaskedSwapAbScheduler<BM_SWAP> sched(M_max, N, G, masked_m);
+    int32_t a_m_off, b_n_off, c_m_off, c_n_off;
+
+    if (wid == 0) {
+        if (elect_one_sync()) {
+            uint32_t stage = 0, phase = 0;
+            while (sched.get_next(a_m_off, b_n_off, c_m_off, c_n_off)) {
+                for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+                    mbarrier_wait(&smem.empty_bar[stage], phase ^ 1u);
+
+                    uint32_t tx_bytes = Smem::SMEM_B_STAGE + Smem::SMEM_A_STAGE;
+                    const int32_t k_off = static_cast<int32_t>(kb * BK);
+                    tma_load_2d(smem.b[stage], &tma_b, &smem.full_bar[stage], k_off, b_n_off);
+                    tma_load_2d(smem.a[stage], &tma_a, &smem.full_bar[stage], k_off, a_m_off);
+
+                    if ((kb & 3u) == 0u) {
+                        const int32_t ks = static_cast<int32_t>(kb >> 2);
+                        tma_load_2d(smem.sfb[stage], &tma_sfb, &smem.full_bar[stage], b_n_off, ks);
+                        tma_load_2d(smem.sfa[stage], &tma_sfa, &smem.full_bar[stage], a_m_off, ks);
+                        tx_bytes += Smem::SMEM_SFB_STAGE + Smem::SMEM_SFA_STAGE;
+                    }
+                    mbarrier_arrive_expect_tx(&smem.full_bar[stage], tx_bytes);
+
+                    stage = (stage + 1u == NUM_STAGES) ? 0u : stage + 1u;
+                    phase ^= (stage == 0u);
+                }
+            }
+        }
+    } else if (wid == 2) {
+        uint32_t stage = 0, phase = 0;
+        while (sched.get_next(a_m_off, b_n_off, c_m_off, c_n_off)) {
+            for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+                mbarrier_wait(&smem.full_bar[stage], phase);
+                if ((kb & 3u) == 0u) {
+                    utccp_warp_transpose(smem.sfb[stage], lane);
+                    utccp_warp_transpose(smem.sfa[stage], lane);
+                    fence_proxy_async_shared();
+                }
+                mbarrier_arrive(&smem.sf_ready_bar[stage]);
+
+                stage = (stage + 1u == NUM_STAGES) ? 0u : stage + 1u;
+                phase ^= (stage == 0u);
+            }
+        }
+    } else if (wid == 1) {
+        tmem_relinquish_alloc_permit_1sm();
+        const uint32_t tmem_base = smem.tmem_base_addr;
+
+        if (elect_one_sync()) {
+            uint32_t stage = 0, phase = 0, iter = 0;
+            while (sched.get_next(a_m_off, b_n_off, c_m_off, c_n_off)) {
+                const uint32_t epi_stage = iter % NUM_EPI_STAGES;
+                const uint32_t epi_phase = (iter / NUM_EPI_STAGES) & 1u;
+                const uint32_t tmem_c_col = tmem_base + epi_stage * BM_SWAP;
+                ++iter;
+
+                mbarrier_wait(&smem.tmem_empty_bar[epi_stage], epi_phase ^ 1u);
+
+                for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+                    mbarrier_wait(&smem.sf_ready_bar[stage], phase);
+                    tcgen05_fence_after_thread_sync();
+
+                    if ((kb & 3u) == 0u) {
+                        tcgen05_cp_sf_1sm(tmem_base + TMEM_SFB_COL, make_utccp_sf_desc(smem.sfb[stage]));
+                        tcgen05_cp_sf_1sm(tmem_base + TMEM_SFA_COL, make_utccp_sf_desc(smem.sfa[stage]));
+                    }
+
+                    const uint32_t sf_id = kb & 3u;
+                    // Swapped operands: UMMA_M = 128 (B), UMMA_N = 16 (A)
+                    const uint32_t idesc = make_umma_idesc_mxf8(BN_SWAP, BM_SWAP, sf_id, sf_id);
+                    const uint64_t desc_b_base = make_umma_smem_desc(smem.b[stage], 0, 1024, UmmaSwizzle::SWIZZLE_128B);
+                    const uint64_t desc_a_base = make_umma_smem_desc(smem.a[stage], 0, 1024, UmmaSwizzle::SWIZZLE_128B);
+
+                    #pragma unroll
+                    for (uint32_t uk = 0; uk < BK / UMMA_K; ++uk) {
+                        const uint64_t k_off_16b = static_cast<uint64_t>((uk * UMMA_K) >> 4);
+                        const uint32_t accum = (kb > 0u || uk > 0u) ? 1u : 0u;
+                        tcgen05_mma_mxf8_1sm(
+                            tmem_c_col, desc_b_base + k_off_16b, desc_a_base + k_off_16b, idesc,
+                            tmem_base + TMEM_SFB_COL, tmem_base + TMEM_SFA_COL, accum
+                        );
+                    }
+
+                    tcgen05_commit_1sm(&smem.empty_bar[stage]);
+                    if (kb + 1u == num_k_blocks) {
+                        tcgen05_commit_1sm(&smem.tmem_full_bar[epi_stage]);
+                    }
+
+                    stage = (stage + 1u == NUM_STAGES) ? 0u : stage + 1u;
+                    phase ^= (stage == 0u);
+                }
+            }
+        }
+    } else if (wid >= 4) {
+        const uint32_t epi_tid = tid - 128;  // 0..127 (each thread owns 1 N-column!)
+        const uint32_t tmem_base = smem.tmem_base_addr;
+        uint32_t iter = 0;
+        uint32_t store_buf = 0;
+
+        while (sched.get_next(a_m_off, b_n_off, c_m_off, c_n_off)) {
+            const uint32_t epi_stage = iter % NUM_EPI_STAGES;
+            const uint32_t epi_phase = (iter / NUM_EPI_STAGES) & 1u;
+            const uint32_t tmem_c_col = tmem_base + epi_stage * BM_SWAP;
+            ++iter;
+
+            mbarrier_wait(&smem.tmem_full_bar[epi_stage], epi_phase);
+            tcgen05_fence_after_thread_sync();
+
+            // Single x16 TMEM load retrieves all 16 M-values for this N-column!
+            float r[16];
+            const uint32_t tmem_addr = ((epi_tid & 0x7fu) << 16) | tmem_c_col;
+            tmem_ld_32x32b_x16(tmem_addr, r);
+            tcgen05_wait_ld();
+
+            if (epi_tid == 0) {
+                tma_store_wait_group<NUM_TMA_STORE_BUFS - 1>();
+            }
+            asm volatile("bar.sync 1, 128;");
+
+            // Transpose [128(N), 16(M)] -> [16(M), 128(N)] in SMEM
+            #pragma unroll
+            for (uint32_t m = 0; m < BM_SWAP; ++m) {
+                smem.cd[store_buf][m][epi_tid] = __float2bfloat16_rn(r[m]);
+            }
+
+            fence_proxy_async_shared();
+            asm volatile("bar.sync 1, 128;");
+
+            if (epi_tid == 0) {
+                tma_store_2d(&tma_c, smem.cd[store_buf], c_n_off, c_m_off);
+                tma_store_commit_group();
+            }
+            store_buf ^= 1u;
+
+            tcgen05_fence_before_thread_sync();
+            mbarrier_arrive(&smem.tmem_empty_bar[epi_stage]);
+        }
+
+        if (epi_tid == 0) {
+            tma_store_wait_group<0>();
+        }
+    }
+
+    __syncthreads();
+    if (wid == 1) {
+        tmem_dealloc_1sm(smem.tmem_base_addr, TMEM_TOTAL_COLS);
+    }
+#endif
+}
+
 inline CUtensorMap make_tma_2d_fp8_swizzle128(
     const void* gmem_ptr, uint64_t dim_x_inner, uint64_t dim_y_outer, uint32_t box_x, uint32_t box_y
 ) {
@@ -694,8 +976,8 @@ void fp8_grouped_gemm_masked_sm100_cuda(
     const uint32_t M_max = static_cast<uint32_t>(a.size(1));
     const uint32_t K = static_cast<uint32_t>(a.size(2));
     const uint32_t N = static_cast<uint32_t>(b.size(1));
-    TORCH_CHECK(M_max % 128 == 0 && K % 128 == 0 && N % 128 == 0,
-                "GroupedMasked requires M_max, N, K divisible by 128");
+    TORCH_CHECK(M_max % 16 == 0 && K % 128 == 0 && N % 128 == 0,
+                "GroupedMasked requires M_max % 16 == 0 and N, K divisible by 128");
     if (G == 0 || M_max == 0) return;
 
     const uint64_t K_sf = static_cast<uint64_t>(sfa_packed.size(0));
@@ -703,12 +985,34 @@ void fp8_grouped_gemm_masked_sm100_cuda(
     const uint64_t GN = static_cast<uint64_t>(G) * N;
     const int dev = a.get_device();
 
-    // Use BN=64 (8 stages) for decode MoE to maximize SM spread across active experts!
-    launch_sm100_gemm_impl<GemmMode::GroupedMasked, 64, 8>(
-        a.data_ptr(), GM, K, sfa_packed.data_ptr(), GM, K_sf,
-        b.data_ptr(), GN, sfb_packed.data_ptr(),
-        out.data_ptr(), GM, N, masked_m.data_ptr<int32_t>(), M_max, G, dev
-    );
+    // Swap-AB (BM=16, BN=128, 10 stages): 8x less A traffic + 64x less C traffic for decode MoE!
+    constexpr uint32_t BM_SWAP = 16;
+    constexpr uint32_t NUM_STAGES_SWAP = 10;
+    using SmemSwap = Sm100SwapAbSmem<BM_SWAP, NUM_STAGES_SWAP>;
+
+    CUtensorMap tma_a = make_tma_2d_fp8_swizzle128(a.data_ptr(), K, GM, BK, BM_SWAP);
+    CUtensorMap tma_b = make_tma_2d_fp8_swizzle128(b.data_ptr(), K, GN, BK, 128);
+    CUtensorMap tma_sfa = make_tma_2d_sf_u32(sfa_packed.data_ptr(), GM, K_sf, BM_SWAP);
+    CUtensorMap tma_sfb = make_tma_2d_sf_u32(sfb_packed.data_ptr(), GN, K_sf, 128);
+    CUtensorMap tma_c = make_tma_2d_bf16_store(out.data_ptr(), N, GM, 128, BM_SWAP);
+
+    static bool configured_swap = false;
+    if (!configured_swap) {
+        LIGHTOPS_CUDA_CHECK(cudaFuncSetAttribute(
+            fp8_grouped_gemm_masked_swap_ab_kernel<BM_SWAP, NUM_STAGES_SWAP>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(sizeof(SmemSwap))
+        ));
+        configured_swap = true;
+    }
+
+    int num_sms = 148;
+    cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev);
+    fp8_grouped_gemm_masked_swap_ab_kernel<BM_SWAP, NUM_STAGES_SWAP>
+        <<<static_cast<uint32_t>(num_sms), 256, sizeof(SmemSwap), get_current_cuda_stream()>>>(
+            tma_a, tma_b, tma_sfa, tma_sfb, tma_c, masked_m.data_ptr<int32_t>(), M_max, N, K, G
+        );
+    LIGHTOPS_CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace lightops
