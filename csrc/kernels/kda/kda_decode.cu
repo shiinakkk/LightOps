@@ -1,3 +1,4 @@
+#include "lightops/activations.cuh"
 #include "lightops/common.h"
 #include "lightops/warp_reduce.cuh"
 
@@ -7,14 +8,6 @@
 namespace lightops {
 
 namespace {
-
-__device__ __forceinline__ float sigmoid_f32(float x) {
-    return 1.0f / (1.0f + __expf(-x));
-}
-
-__device__ __forceinline__ float silu_f32_kda(float x) {
-    return x * sigmoid_f32(x);
-}
 
 // ============================================================================
 // 1. Native CUDA KDA Recurrent Decode Kernel (GLM-5.3-Flash: K = V = 128)
@@ -110,14 +103,7 @@ __global__ void kda_recurrent_decode_k128_kernel(
     float decay[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        float x = af[i] + dtf[i];
-        float g;
-        if constexpr (SAFE_GATE) {
-            g = safe_gate_lower_bound * sigmoid_f32(exp_A * x);
-        } else {
-            float sp = (x <= 20.0f) ? __logf(1.0f + __expf(x)) : x;
-            g = -exp_A * sp;
-        }
+        float g = kda_gate_f32<SAFE_GATE>(af[i] + dtf[i], exp_A, safe_gate_lower_bound);
         decay[i] = __expf(g);
     }
 
@@ -235,7 +221,7 @@ __global__ void causal_conv1d_update_k4_kernel(
         acc += __bfloat162float(bias[d]);
     }
     if constexpr (APPLY_SILU) {
-        acc = silu_f32_kda(acc);
+        acc = silu_f32(acc);
     }
     out[b * D + d] = __float2bfloat16_rn(acc);
 }

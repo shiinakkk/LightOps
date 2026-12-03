@@ -1,4 +1,5 @@
 #include "lightops/common.h"
+#include "lightops/fp8_utils.cuh"
 #include "lightops/warp_reduce.cuh"
 
 #include <cuda_bf16.h>
@@ -73,23 +74,11 @@ __global__ void fp8_block_gemm_decode_kernel(
             bv[r] = B_u4[(n_base + r) * K_vec + vec_off];
         }
 
-        // Convert B once to FP32 registers (16 floats x 4 rows)
+        // Convert B once to FP32 registers (16 floats x 4 rows) via shared fp8_utils primitive
         float bf[ROWS_PER_WARP][16];
         #pragma unroll
         for (int r = 0; r < ROWS_PER_WARP; ++r) {
-            const uint32_t* w32 = reinterpret_cast<const uint32_t*>(&bv[r]);
-            #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                uint32_t packed = w32[w];
-                __half2 h0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(packed & 0xffffu), __NV_E4M3);
-                __half2 h1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(packed >> 16), __NV_E4M3);
-                float2 f0 = __half22float2(h0);
-                float2 f1 = __half22float2(h1);
-                bf[r][w * 4 + 0] = f0.x;
-                bf[r][w * 4 + 1] = f0.y;
-                bf[r][w * 4 + 2] = f1.x;
-                bf[r][w * 4 + 3] = f1.y;
-            }
+            fp8x16_e4m3_unpack(bv[r], bf[r]);
         }
 
         // Accumulate across M_TILE tokens reusing B in registers
@@ -98,22 +87,8 @@ __global__ void fp8_block_gemm_decode_kernel(
             const int64_t m = m_base + mi;
             if (m >= M) continue;
             const float scale = A_s[m * K_blocks + kb] * sb;
-            uint4 av = A_u4[m * K_vec + vec_off];
-            const uint32_t* a32 = reinterpret_cast<const uint32_t*>(&av);
-
             float af[16];
-            #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                uint32_t packed = a32[w];
-                __half2 h0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(packed & 0xffffu), __NV_E4M3);
-                __half2 h1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(packed >> 16), __NV_E4M3);
-                float2 f0 = __half22float2(h0);
-                float2 f1 = __half22float2(h1);
-                af[w * 4 + 0] = f0.x;
-                af[w * 4 + 1] = f0.y;
-                af[w * 4 + 2] = f1.x;
-                af[w * 4 + 3] = f1.y;
-            }
+            fp8x16_e4m3_unpack(A_u4[m * K_vec + vec_off], af);
 
             #pragma unroll
             for (int r = 0; r < ROWS_PER_WARP; ++r) {

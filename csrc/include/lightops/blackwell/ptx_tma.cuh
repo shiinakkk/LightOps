@@ -112,4 +112,59 @@ __device__ __forceinline__ void fence_proxy_async_shared() {
 #endif
 }
 
+// Host TMA 2D Descriptor builders (reusable across FP8 GEMM, Grouped MoE, DSA Sparse MLA, KDA)
+inline CUtensorMap make_tma_2d_fp8_swizzle128(
+    const void* gmem_ptr, uint64_t dim_x_inner, uint64_t dim_y_outer, uint32_t box_x, uint32_t box_y
+) {
+    CUtensorMap map{};
+    cuuint64_t global_dim[2] = {dim_x_inner, dim_y_outer};
+    cuuint64_t global_stride[1] = {dim_x_inner};
+    cuuint32_t box_dim[2] = {box_x, box_y};
+    cuuint32_t elem_stride[2] = {1, 1};
+    CUresult res = cuTensorMapEncodeTiled(
+        &map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(gmem_ptr),
+        global_dim, global_stride, box_dim, elem_stride,
+        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+        CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
+    );
+    TORCH_CHECK(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled (FP8) failed: ", static_cast<int>(res));
+    return map;
+}
+
+inline CUtensorMap make_tma_2d_sf_u32(
+    const void* gmem_ptr, uint64_t dim_mn_inner, uint64_t dim_ks_outer, uint32_t box_mn
+) {
+    CUtensorMap map{};
+    cuuint64_t global_dim[2] = {dim_mn_inner, dim_ks_outer};
+    cuuint64_t global_stride[1] = {dim_mn_inner * sizeof(uint32_t)};
+    cuuint32_t box_dim[2] = {box_mn, 1};
+    cuuint32_t elem_stride[2] = {1, 1};
+    CUresult res = cuTensorMapEncodeTiled(
+        &map, CU_TENSOR_MAP_DATA_TYPE_UINT32, 2, const_cast<void*>(gmem_ptr),
+        global_dim, global_stride, box_dim, elem_stride,
+        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+        CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
+    );
+    TORCH_CHECK(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled (SF) failed: ", static_cast<int>(res));
+    return map;
+}
+
+inline CUtensorMap make_tma_2d_bf16_store(
+    void* gmem_ptr, uint64_t N_inner, uint64_t M_outer, uint32_t box_n, uint32_t box_m
+) {
+    CUtensorMap map{};
+    cuuint64_t global_dim[2] = {N_inner, M_outer};
+    cuuint64_t global_stride[1] = {N_inner * sizeof(uint16_t)};
+    cuuint32_t box_dim[2] = {box_n, box_m};
+    cuuint32_t elem_stride[2] = {1, 1};
+    CUresult res = cuTensorMapEncodeTiled(
+        &map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, gmem_ptr,
+        global_dim, global_stride, box_dim, elem_stride,
+        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+        CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
+    );
+    TORCH_CHECK(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled (BF16 C) failed: ", static_cast<int>(res));
+    return map;
+}
+
 }  // namespace lightops::blackwell

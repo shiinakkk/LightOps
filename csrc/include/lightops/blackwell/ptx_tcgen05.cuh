@@ -67,6 +67,16 @@ __device__ __forceinline__ uint64_t make_utccp_sf_desc(const void* smem_ptr) {
     return make_umma_smem_desc(smem_ptr, 0, 128, UmmaSwizzle::NONE);
 }
 
+// Warp-level 128-element u32 SMEM transpose required before tcgen05.cp.32x128b.warpx4
+__device__ __forceinline__ void utccp_warp_transpose(uint32_t* smem_ptr, int lane) {
+    uint32_t v0 = smem_ptr[0 * 32 + lane];
+    uint32_t v1 = smem_ptr[1 * 32 + lane];
+    uint32_t v2 = smem_ptr[2 * 32 + lane];
+    uint32_t v3 = smem_ptr[3 * 32 + lane];
+    __syncwarp();
+    reinterpret_cast<uint4*>(smem_ptr)[lane] = make_uint4(v0, v1, v2, v3);
+}
+
 // Allocate / deallocate Tensor Memory (TMEM) columns for 1-SM CTA group (Blackwell tcgen05)
 __device__ __forceinline__ void tmem_alloc_1sm(uint32_t* smem_tmem_addr, uint32_t num_cols) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)

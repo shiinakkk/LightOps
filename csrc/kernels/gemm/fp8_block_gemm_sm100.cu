@@ -1,4 +1,5 @@
 #include "lightops/common.h"
+#include "lightops/fp8_utils.cuh"
 #include "lightops/warp_reduce.cuh"
 #include "lightops/blackwell/ptx_tcgen05.cuh"
 #include "lightops/blackwell/ptx_tma.cuh"
@@ -105,15 +106,6 @@ struct __align__(1024) Sm100Fp8Smem {
     uint64_t tmem_empty_bar[NUM_EPI_STAGES];
     uint32_t tmem_base_addr;
 };
-
-__device__ __forceinline__ void utccp_warp_transpose(uint32_t* smem_ptr, int lane) {
-    uint32_t v0 = smem_ptr[0 * 32 + lane];
-    uint32_t v1 = smem_ptr[1 * 32 + lane];
-    uint32_t v2 = smem_ptr[2 * 32 + lane];
-    uint32_t v3 = smem_ptr[3 * 32 + lane];
-    __syncwarp();
-    reinterpret_cast<uint4*>(smem_ptr)[lane] = make_uint4(v0, v1, v2, v3);
-}
 
 // Unified deterministic persistent tile scheduler (identical across all 4 warp roles!)
 template <GemmMode MODE, uint32_t BN>
@@ -816,46 +808,8 @@ __global__ void fp8_grouped_gemm_masked_decode_kernel(
                 uint4 bv0 = B_u4[(b_row0 + 0) * K_vec + vec_off];
                 uint4 bv1 = B_u4[(b_row0 + 1) * K_vec + vec_off];
 
-                const uint32_t* a32 = reinterpret_cast<const uint32_t*>(&av);
-                const uint32_t* b0_32 = reinterpret_cast<const uint32_t*>(&bv0);
-                const uint32_t* b1_32 = reinterpret_cast<const uint32_t*>(&bv1);
-
-                float dot0 = 0.0f;
-                float dot1 = 0.0f;
-                #pragma unroll
-                for (int w = 0; w < 4; ++w) {
-                    uint32_t ap = a32[w];
-                    uint32_t bp0 = b0_32[w];
-                    uint32_t bp1 = b1_32[w];
-
-                    __half2 ah0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(ap & 0xffffu), __NV_E4M3);
-                    __half2 ah1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(ap >> 16), __NV_E4M3);
-                    float2 af0 = __half22float2(ah0);
-                    float2 af1 = __half22float2(ah1);
-
-                    __half2 b0h0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(bp0 & 0xffffu), __NV_E4M3);
-                    __half2 b0h1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(bp0 >> 16), __NV_E4M3);
-                    float2 b0f0 = __half22float2(b0h0);
-                    float2 b0f1 = __half22float2(b0h1);
-
-                    __half2 b1h0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(bp1 & 0xffffu), __NV_E4M3);
-                    __half2 b1h1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(bp1 >> 16), __NV_E4M3);
-                    float2 b1f0 = __half22float2(b1h0);
-                    float2 b1f1 = __half22float2(b1h1);
-
-                    dot0 = fmaf(af0.x, b0f0.x, dot0);
-                    dot0 = fmaf(af0.y, b0f0.y, dot0);
-                    dot0 = fmaf(af1.x, b0f1.x, dot0);
-                    dot0 = fmaf(af1.y, b0f1.y, dot0);
-
-                    dot1 = fmaf(af0.x, b1f0.x, dot1);
-                    dot1 = fmaf(af0.y, b1f0.y, dot1);
-                    dot1 = fmaf(af1.x, b1f1.x, dot1);
-                    dot1 = fmaf(af1.y, b1f1.y, dot1);
-                }
-
-                acc0 = fmaf(dot0, scale, acc0);
-                acc1 = fmaf(dot1, scale, acc1);
+                acc0 = fmaf(fp8x16_e4m3_dot_f32(av, bv0), scale, acc0);
+                acc1 = fmaf(fp8x16_e4m3_dot_f32(av, bv1), scale, acc1);
             }
 
             float sum0 = warp_reduce_sum(acc0);
@@ -867,60 +821,6 @@ __global__ void fp8_grouped_gemm_masked_decode_kernel(
         }
         cur_start = cur_end;
     }
-}
-
-inline CUtensorMap make_tma_2d_fp8_swizzle128(
-    const void* gmem_ptr, uint64_t dim_x_inner, uint64_t dim_y_outer, uint32_t box_x, uint32_t box_y
-) {
-    CUtensorMap map{};
-    cuuint64_t global_dim[2] = {dim_x_inner, dim_y_outer};
-    cuuint64_t global_stride[1] = {dim_x_inner};
-    cuuint32_t box_dim[2] = {box_x, box_y};
-    cuuint32_t elem_stride[2] = {1, 1};
-    CUresult res = cuTensorMapEncodeTiled(
-        &map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(gmem_ptr),
-        global_dim, global_stride, box_dim, elem_stride,
-        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-        CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
-    );
-    TORCH_CHECK(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled (FP8) failed: ", static_cast<int>(res));
-    return map;
-}
-
-inline CUtensorMap make_tma_2d_sf_u32(
-    const void* gmem_ptr, uint64_t dim_mn_inner, uint64_t dim_ks_outer, uint32_t box_mn
-) {
-    CUtensorMap map{};
-    cuuint64_t global_dim[2] = {dim_mn_inner, dim_ks_outer};
-    cuuint64_t global_stride[1] = {dim_mn_inner * sizeof(uint32_t)};
-    cuuint32_t box_dim[2] = {box_mn, 1};
-    cuuint32_t elem_stride[2] = {1, 1};
-    CUresult res = cuTensorMapEncodeTiled(
-        &map, CU_TENSOR_MAP_DATA_TYPE_UINT32, 2, const_cast<void*>(gmem_ptr),
-        global_dim, global_stride, box_dim, elem_stride,
-        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
-        CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
-    );
-    TORCH_CHECK(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled (SF) failed: ", static_cast<int>(res));
-    return map;
-}
-
-inline CUtensorMap make_tma_2d_bf16_store(
-    void* gmem_ptr, uint64_t N_inner, uint64_t M_outer, uint32_t box_n, uint32_t box_m
-) {
-    CUtensorMap map{};
-    cuuint64_t global_dim[2] = {N_inner, M_outer};
-    cuuint64_t global_stride[1] = {N_inner * sizeof(uint16_t)};
-    cuuint32_t box_dim[2] = {box_n, box_m};
-    cuuint32_t elem_stride[2] = {1, 1};
-    CUresult res = cuTensorMapEncodeTiled(
-        &map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, gmem_ptr,
-        global_dim, global_stride, box_dim, elem_stride,
-        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
-        CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
-    );
-    TORCH_CHECK(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled (BF16 C) failed: ", static_cast<int>(res));
-    return map;
 }
 
 template <GemmMode MODE, uint32_t BN, uint32_t NUM_STAGES>

@@ -16,10 +16,6 @@ constexpr int MHC_SPLIT_K = 32;
 constexpr int MHC_ROWS_PER_BLK = 4;
 constexpr int MHC_ROW_GROUPS = MHC_MIX_DIM / MHC_ROWS_PER_BLK;  // 6
 
-__device__ __forceinline__ float sigmoid_f32(float x) {
-    return 1.0f / (1.0f + __expf(-x));
-}
-
 // ============================================================================
 // 1. mhc4_post: 4-stream residual combination + branch output expansion
 //    out[m, s_out, h] = post[m, s_out] * branch[m, h]

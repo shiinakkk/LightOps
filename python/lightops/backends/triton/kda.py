@@ -10,6 +10,12 @@ try:
     import triton
     import triton.language as tl
 
+    from lightops.primitives.triton.delta_rule import (
+        invert_unit_lower_tri_16,
+        kda_gate_log_decay,
+        l2_normalize_rows,
+    )
+
     _HAS_TRITON = True
 except ImportError:
     _HAS_TRITON = False
@@ -60,16 +66,11 @@ if _HAS_TRITON:
         exp_A = tl.exp(tl.load(A_log_ptr + pid_h).to(tl.float32))
 
         if USE_QK_L2NORM:
-            q = q * tl.rsqrt(tl.sum(q * q, axis=1)[:, None] + 1e-6)
-            k = k * tl.rsqrt(tl.sum(k * k, axis=1)[:, None] + 1e-6)
+            q = l2_normalize_rows(q)
+            k = l2_normalize_rows(k)
         q = q * scale
 
-        x = a + dt_b[None, :]
-        if SAFE_GATE:
-            g = safe_gate_lower_bound * tl.sigmoid(exp_A * x)
-        else:
-            sp = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
-            g = -exp_A * sp
+        g = kda_gate_log_decay(a, dt_b, exp_A, safe_gate_lower_bound, SAFE_GATE)
         g = tl.where(mask_t[:, None], g, 0.0)
         g_cum = tl.cumsum(g, axis=0)  # [BT, D]
 
@@ -105,15 +106,8 @@ if _HAS_TRITON:
         A = tl.dot(k_pos, tl.trans(k_neg), out_dtype=tl.float32) * beta[:, None]
         A = tl.where(idx[:, None] > idx[None, :], A, 0.0)
 
-        # Exact (I + A)^{-1} for strictly lower-triangular BT=16: only 4 doubling steps (M^16 = 0)!
-        M = -A
-        inv = tl.where(idx[:, None] == idx[None, :], 1.0, 0.0) + M
-        M2 = tl.dot(M, M, out_dtype=tl.float32)
-        inv = inv + tl.dot(inv, M2, out_dtype=tl.float32)
-        M4 = tl.dot(M2, M2, out_dtype=tl.float32)
-        inv = inv + tl.dot(inv, M4, out_dtype=tl.float32)
-        M8 = tl.dot(M4, M4, out_dtype=tl.float32)
-        inv = inv + tl.dot(inv, M8, out_dtype=tl.float32)
+        # Exact (I + A)^{-1} for strictly lower-triangular BT=16 via shared delta_rule primitive
+        inv = invert_unit_lower_tri_16(A, idx)
 
         W = tl.dot(inv, rhs_w, out_dtype=tl.float32)
         U = tl.dot(inv, rhs_u, out_dtype=tl.float32)
