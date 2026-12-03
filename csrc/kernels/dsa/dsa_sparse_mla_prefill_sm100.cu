@@ -1,20 +1,14 @@
 /*
- * LightOps Native Blackwell (sm_103a/sm_100a) FlashMLA-Aligned Hybrid Kernel:
- * 256-Thread Parallel `cp.async.cg` Producer (~14 TB/s L2)
- * + `M=64(pad) x N=64/256` `tcgen05.mma.cta_group::1.kind::f16` (100% N=256 width!)
- * + O-Resident-in-TMEM + Warp-0 Register-Local Zero-Sync Softmax
+ * LightOps Native Blackwell (sm_103a/sm_100a) 12-Warp Warp-Specialized
+ * 3-Stage Pipelined `cp.async.wait_group 1` (256t Producer, ~14 TB/s L2)
+ * + 128-Thread 4-Warp `mma.sync.m16n8k16` Consumer (Q & O 100% in registers)
+ * + 4-Head/Warp `ex2.approx.f32` Online Softmax Sparse MLA Prefill Kernel
  * (GLM-5.3-Flash DSA, H=16, D=512, zero CUTLASS/CuTe).
  *
- * 10 Warps (320 threads/CTA), 512 TMEM cols, 209 KB SMEM:
- *   - Warps 2..9 (256t): Dedicated `cp.async.cg` SWIZZLE_128B 2-stage KV loader.
- *   - Warp 1 (32t):      Dedicated `tcgen05.mma.cta_group::1.kind::f16` issuer:
- *       QK^T: Q[64,512] @ K^T[512,64] -> tmem_s [64,64] (cols 448..511)
- *       PV:   P[64,64]  @ V[64,256]   -> tmem_o0 (cols 0..255, accum=1, 4 MMAs!)
- *             P[64,64]  @ V[64,128]   -> tmem_o1 (cols 256..383, accum=1, 4 MMAs!)
- *             P[64,64]  @ V[64,128]   -> tmem_pv_tail (cols 384..511, accum=0, 4 MMAs!)
- *   - Warp 0 (32t):      Lanes 0..15 own all 16 real heads:
- *       Register-local Softmax (0 shuffles, 0 barriers, ex2.approx.f32),
- *       in-place TMEM O rescale (skipped when alpha==1), and tail accumulate.
+ * 12 Warps (384 threads/CTA), 213 KB SMEM (3 stages x 64 KB K + 17.4 KB S + 2.3 KB P):
+ *   - Warps 4..11 (256t, Producer): Always keeps 2 `cp.async.cg` groups in flight
+ *     (`cp.async.wait_group 1`) into 3-stage SWIZZLE_128B ring buffer.
+ *   - Warps 0..3  (128t, Consumer): Runs 100% overlapped on stage `iter % 3`.
  */
 
 #include <cuda.h>
@@ -26,18 +20,21 @@
 #include <cmath>
 
 #include "lightops/blackwell/ptx_tma.cuh"
-#include "lightops/blackwell/ptx_tcgen05.cuh"
 
 namespace lightops::dsa {
 
 using namespace lightops::blackwell;
 
 constexpr int kH = 16;
-constexpr int kMPad = 64;
 constexpr int kD = 512;
+constexpr int kDPerWarp = 128;
 constexpr int kBKV = 64;
 constexpr int kNumDTiles64 = 8;
-constexpr int kStages = 2;
+constexpr int kStages = 3;
+
+__device__ __forceinline__ void bar_sync_consumer() {
+    asm volatile("bar.sync 1, 128;\n" ::: "memory");
+}
 
 __device__ __forceinline__ void bar_sync_producer() {
     asm volatile("bar.sync 2, 256;\n" ::: "memory");
@@ -63,25 +60,53 @@ __device__ __forceinline__ void warpgroup_reg_dealloc() {
 #endif
 }
 
-// All SWIZZLE_128B buffers placed at 1024-byte aligned offsets!
-struct alignas(1024) FlashMLAStyleSmem {
-    __nv_bfloat16 k_buf[kStages][kNumDTiles64][kBKV * 64];  // 128 KB (offset 0)
-    __nv_bfloat16 q_buf[kNumDTiles64][kMPad * 64];          //  64 KB (offset 128 KB)
-    __nv_bfloat16 p_buf[kMPad * kBKV];                      //   8 KB (offset 192 KB)
-    float o_tail[kH][128];                                  //   8 KB (offset 200 KB)
-    int32_t slots_smem[kStages][kBKV];                      // 512 B
-    uint8_t valid_smem[kStages][kBKV];                      // 128 B
-    uint32_t tmem_base;
+__device__ __forceinline__ void ldmatrix_x2(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
+    uint32_t addr = smem_ptr_to_u32(smem_ptr);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared::cta.b16 {%0, %1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(addr));
+}
+
+__device__ __forceinline__ void ldmatrix_x2_trans(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
+    uint32_t addr = smem_ptr_to_u32(smem_ptr);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared::cta.b16 {%0, %1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(addr));
+}
+
+__device__ __forceinline__ void ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr
+) {
+    uint32_t addr = smem_ptr_to_u32(smem_ptr);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared::cta.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+}
+
+struct alignas(128) WarpSpec3StageMmaSmem {
+    __nv_bfloat16 k_buf[kStages][kNumDTiles64][kBKV * 64];  // 192 KB (3 stages, SWIZZLE_128B)
+    float s_reduce[4][kH][kBKV + 4];                        // 17.4 KB (padded, 0 bank conflicts)
+    __nv_bfloat16 p_smem[kH][kBKV + 8];                     // 2.3 KB (padded, 0 bank conflicts)
+    float alpha_smem[kH];                                   // 64 B
+    float inv_l_smem[kH];                                   // 64 B
+    int32_t slots_smem[kStages][kBKV];                      // 768 B
+    uint8_t valid_smem[kStages][kBKV];                      // 192 B
     alignas(8) uint64_t k_full[kStages];
     alignas(8) uint64_t k_empty[kStages];
-    alignas(8) uint64_t qk_done;
-    alignas(8) uint64_t p_ready;
-    alignas(8) uint64_t pv_done;
-    alignas(8) uint64_t tail_read;
 };
 
-__global__ void __launch_bounds__(320, 1)
-dsa_sparse_mla_prefill_flashmla_kernel(
+__global__ void __launch_bounds__(384, 1)
+dsa_sparse_mla_prefill_warpspec_mma_kernel(
     const __nv_bfloat16* __restrict__ q_ptr,      // [T, 16, 512]
     const __nv_bfloat16* __restrict__ kv_ptr,     // [num_slots, 512]
     const int32_t* __restrict__ topk_ptr,         // [T, topk]
@@ -89,76 +114,41 @@ dsa_sparse_mla_prefill_flashmla_kernel(
     int32_t topk,
     float sm_scale_log2
 ) {
-    extern __shared__ __align__(1024) char smem_raw[];
-    FlashMLAStyleSmem& smem = *reinterpret_cast<FlashMLAStyleSmem*>(smem_raw);
+    extern __shared__ __align__(128) char smem_raw[];
+    WarpSpec3StageMmaSmem& smem = *reinterpret_cast<WarpSpec3StageMmaSmem*>(smem_raw);
 
-    const int tid = threadIdx.x;  // 0..319
-    const int warp_id = tid >> 5; // 0..9
+    const int tid = threadIdx.x;  // 0..383
+    const int warp_id = tid >> 5; // 0..11
     const int lane = tid & 31;
     const int pid_t = blockIdx.x;
 
-    // 1. Allocate 512 TMEM cols (warp 0) + init mbarriers
-    if (warp_id == 0) {
-        tmem_alloc_1sm(&smem.tmem_base, 512);
-        tmem_relinquish_alloc_permit_1sm();
-    }
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
             mbarrier_init(&smem.k_full[s], 1);
             mbarrier_init(&smem.k_empty[s], 1);
         }
-        mbarrier_init(&smem.qk_done, 1);
-        mbarrier_init(&smem.p_ready, 1);
-        mbarrier_init(&smem.pv_done, 1);
-        mbarrier_init(&smem.tail_read, 1);
         fence_proxy_async_shared();
-    }
-
-    // 2. Load Q[pid_t, 0..15, 0..511] into rows 0..15 of smem.q_buf (SWIZZLE_128B), zero rows 16..63
-    const __nv_bfloat16* q_tok = q_ptr + static_cast<int64_t>(pid_t) * kH * kD;
-    const uint4 zero4 = make_uint4(0, 0, 0, 0);
-    for (int idx = tid; idx < kMPad * (kD / 8); idx += 320) {
-        const int r = idx >> 6;     // 0..63
-        const int c64 = idx & 63;   // 0..63
-        const int dt = c64 >> 3;    // 0..7
-        const int c = c64 & 7;      // 0..7
-        const int sc = c ^ (r & 7);
-        reinterpret_cast<uint4*>(smem.q_buf[dt])[r * 8 + sc] =
-            (r < kH) ? reinterpret_cast<const uint4*>(q_tok + r * kD + dt * 64)[c] : zero4;
-    }
-    // Zero rows 16..63 of smem.p_buf once
-    for (int idx = tid; idx < (kMPad - kH) * 8; idx += 320) {
-        const int r = kH + (idx >> 3);
-        const int c = idx & 7;
-        reinterpret_cast<uint4*>(smem.p_buf)[r * 8 + c] = zero4;
-    }
-    // Zero o_tail [16, 128]
-    for (int idx = tid; idx < kH * 32; idx += 320) {
-        reinterpret_cast<float4*>(smem.o_tail)[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
     }
     __syncthreads();
 
-    const uint32_t tmem_base = smem.tmem_base;
     const int num_iters = (topk + kBKV - 1) / kBKV;
 
     // =========================================================================
-    // WARPS 2..9 (256 threads): Parallel cp.async.cg SWIZZLE_128B Producer
+    // PRODUCER GROUP: Warps 4..11 (256t) - 2-in-flight cp.async.wait_group 1!
     // =========================================================================
-    if (warp_id >= 2) {
+    if (warp_id >= 4) {
         warpgroup_reg_dealloc<40>();
-        const int ptid = tid - 64;  // 0..255
+        const int ptid = tid - 128;  // 0..255
         const int32_t* row_topk = topk_ptr + static_cast<int64_t>(pid_t) * topk;
 
-        for (int iter = 0; iter < num_iters; ++iter) {
-            const int st = iter & 1;
-            if (iter >= kStages) {
-                const int empty_phase = ((iter - kStages) >> 1) & 1;
+        auto issue_stage = [&](int it, int st) {
+            if (it >= kStages) {
+                const int empty_phase = ((it - kStages) / kStages) & 1;
                 mbarrier_wait(&smem.k_empty[st], empty_phase);
             }
-
             if (ptid < kBKV) {
-                const int j = iter * kBKV + ptid;
+                const int j = it * kBKV + ptid;
                 int32_t slot = (j < topk) ? row_topk[j] : -1;
                 smem.valid_smem[st][ptid] = (slot >= 0) ? 1 : 0;
                 smem.slots_smem[st][ptid] = (slot >= 0) ? slot : 0;
@@ -179,258 +169,217 @@ dsa_sparse_mla_prefill_flashmla_kernel(
                 asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sdst), "l"(gsrc) : "memory");
             }
             asm volatile("cp.async.commit_group;\n" ::: "memory");
-            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        };
+
+        if (num_iters > 0) {
+            issue_stage(0, 0);
+        }
+        int st_cur = 0;
+        for (int iter = 0; iter < num_iters; ++iter) {
+            int st_next = (st_cur + 1 == kStages) ? 0 : (st_cur + 1);
+            if (iter + 1 < num_iters) {
+                issue_stage(iter + 1, st_next);
+                asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            } else {
+                asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            }
             bar_sync_producer();
-
             if (ptid == 0) {
-                mbarrier_arrive(&smem.k_full[st]);
+                mbarrier_arrive(&smem.k_full[st_cur]);
             }
+            st_cur = st_next;
         }
+        return;
     }
+
     // =========================================================================
-    // WARP 1 (32 threads): Dedicated Blackwell tcgen05.mma (M=64, N=64/256/128)
+    // CONSUMER GROUP: Warps 0..3 (128 threads) - 4-Warp mma.sync (D=128/warp)
     // =========================================================================
-    else if (warp_id == 1) {
-        warpgroup_reg_dealloc<40>();
-        const uint32_t tmem_o0 = tmem_base;            // cols   0..255 (D=  0..255, accum=1)
-        const uint32_t tmem_o1 = tmem_base + 256;      // cols 256..383 (D=256..383, accum=1)
-        const uint32_t tmem_pv_tail = tmem_base + 384; // cols 384..511 (D=384..511, accum=0)
-        const uint32_t tmem_s = tmem_base + 448;       // cols 448..511 (QK^T [64, 64])
+    warpgroup_reg_alloc<232>();
 
-        constexpr uint32_t idesc_qk  = make_umma_idesc_bf16(64, 64,  false, false);
-        constexpr uint32_t idesc_pv0 = make_umma_idesc_bf16(64, 256, false, true);
-        constexpr uint32_t idesc_pv1 = make_umma_idesc_bf16(64, 128, false, true);
+    const int d_warp_base = warp_id * kDPerWarp;
+    const int dt_base = warp_id * 2;
+    const int group = lane >> 2;
+    const int tid4 = lane & 3;
 
-        // Precompute ONLY 1 base descriptor per buffer (0 register pressure!)
-        const uint64_t q_desc0 = make_umma_smem_desc(smem.q_buf[0], 16, 1024, UmmaSwizzle::SWIZZLE_128B);
-        const uint64_t p_desc0 = make_umma_smem_desc(smem.p_buf, 16, 1024, UmmaSwizzle::SWIZZLE_128B);
-        const uint64_t k_desc_s0 = make_umma_smem_desc(smem.k_buf[0][0], 16, 1024, UmmaSwizzle::SWIZZLE_128B);
-        const uint64_t k_desc_s1 = make_umma_smem_desc(smem.k_buf[1][0], 16, 1024, UmmaSwizzle::SWIZZLE_128B);
-        const uint64_t v_desc_s0 = make_umma_smem_desc(smem.k_buf[0][0], 8192, 1024, UmmaSwizzle::SWIZZLE_128B);
-        const uint64_t v_desc_s1 = make_umma_smem_desc(smem.k_buf[1][0], 8192, 1024, UmmaSwizzle::SWIZZLE_128B);
-
-        for (int iter = 0; iter < num_iters; ++iter) {
-            const int st = iter & 1;
-            const int full_phase = (iter >> 1) & 1;
-
-            if (iter > 0) {
-                mbarrier_wait(&smem.tail_read, (iter - 1) & 1);
-            }
-            mbarrier_wait(&smem.k_full[st], full_phase);
-
-            // 1) QK^T: Q[64, 512] @ K^T[512, 64] -> tmem_s [64, 64] (M=64, N=64)
-            if (elect_one_sync()) {
-                const uint64_t k_base = st ? k_desc_s1 : k_desc_s0;
-                #pragma unroll
-                for (int dt = 0; dt < kNumDTiles64; ++dt) {
-                    const uint64_t q_dt = q_desc0 + static_cast<uint64_t>(dt * 512);  // 8192B >> 4 = 512
-                    const uint64_t k_dt = k_base  + static_cast<uint64_t>(dt * 512);
-                    #pragma unroll
-                    for (int ks = 0; ks < 4; ++ks) {
-                        tcgen05_mma_f16_1sm(
-                            tmem_s, q_dt + ks * 2ULL, k_dt + ks * 2ULL,
-                            idesc_qk, (dt > 0 || ks > 0) ? 1u : 0u
-                        );
-                    }
-                }
-                tcgen05_commit_1sm(&smem.qk_done);
-            }
-
-            // Wait for Warp 0 to finish Softmax + O_tmem rescale
-            mbarrier_wait(&smem.p_ready, iter & 1);
-
-            // 2) PV: P[64, 64] @ V[64, 512] in ONLY 12 MMAs (N=256 + N=128 + N=128)!
-            if (elect_one_sync()) {
-                const uint32_t acc_o = (iter > 0) ? 1u : 0u;
-                const uint64_t v_base = st ? v_desc_s1 : v_desc_s0;
-                // D = 0..255 -> tmem_o0 (M=64, N=256, 100% Blackwell width!)
-                #pragma unroll
-                for (int ks = 0; ks < 4; ++ks) {
-                    tcgen05_mma_f16_1sm(
-                        tmem_o0, p_desc0 + ks * 2ULL, v_base + ks * 128ULL,
-                        idesc_pv0, (acc_o || ks > 0) ? 1u : 0u
-                    );
-                }
-                // D = 256..383 -> tmem_o1 (M=64, N=128)
-                #pragma unroll
-                for (int ks = 0; ks < 4; ++ks) {
-                    tcgen05_mma_f16_1sm(
-                        tmem_o1, p_desc0 + ks * 2ULL, v_base + 4ULL * 512ULL + ks * 128ULL,
-                        idesc_pv1, (acc_o || ks > 0) ? 1u : 0u
-                    );
-                }
-                // D = 384..511 -> tmem_pv_tail (M=64, N=128, fresh accum=0, reuses tmem_s cols!)
-                #pragma unroll
-                for (int ks = 0; ks < 4; ++ks) {
-                    tcgen05_mma_f16_1sm(
-                        tmem_pv_tail, p_desc0 + ks * 2ULL, v_base + 6ULL * 512ULL + ks * 128ULL,
-                        idesc_pv1, ks > 0 ? 1u : 0u
-                    );
-                }
-                tcgen05_commit_1sm(&smem.pv_done);
-                tcgen05_commit_1sm(&smem.k_empty[st]);
-            }
-        }
+    uint32_t q_reg[8][4];
+    const __nv_bfloat16* q_row0 = q_ptr + (static_cast<int64_t>(pid_t) * kH + group) * kD + d_warp_base;
+    const __nv_bfloat16* q_row8 = q_ptr + (static_cast<int64_t>(pid_t) * kH + group + 8) * kD + d_warp_base;
+    auto load_scaled_bf162 = [&](const __nv_bfloat16* p) -> uint32_t {
+        __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(p);
+        float2 f = __bfloat1622float2(v);
+        __nv_bfloat162 out = __floats2bfloat162_rn(f.x * sm_scale_log2, f.y * sm_scale_log2);
+        return *reinterpret_cast<const uint32_t*>(&out);
+    };
+    #pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        const int c0 = ks * 16 + tid4 * 2;
+        const int c8 = c0 + 8;
+        q_reg[ks][0] = load_scaled_bf162(q_row0 + c0);
+        q_reg[ks][1] = load_scaled_bf162(q_row8 + c0);
+        q_reg[ks][2] = load_scaled_bf162(q_row0 + c8);
+        q_reg[ks][3] = load_scaled_bf162(q_row8 + c8);
     }
-    // =========================================================================
-    // WARP 0 (32 threads): Lanes 0..15 own all 16 heads! Zero-sync Softmax + Batched TMEM Rescale
-    // =========================================================================
-    else {
-        warpgroup_reg_alloc<232>();
-        const uint32_t tmem_o0 = tmem_base;
-        const uint32_t tmem_pv_tail = tmem_base + 384;
-        const uint32_t tmem_s = tmem_base + 448;
 
-        float m_i = -1e38f;
-        float l_i = 0.0f;
-        const bool is_head = (lane < kH);
+    float o_acc[16][4];
+    #pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        o_acc[nt][0] = 0.0f; o_acc[nt][1] = 0.0f; o_acc[nt][2] = 0.0f; o_acc[nt][3] = 0.0f;
+    }
 
-        for (int iter = 0; iter < num_iters; ++iter) {
-            const int st = iter & 1;
+    float m_i[4] = {-1e38f, -1e38f, -1e38f, -1e38f};
+    float l_i[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-            // 1) Read S[0..15, 0..63] from tmem_s + pure register-local Softmax
-            mbarrier_wait(&smem.qk_done, iter & 1);
-            float alpha = 1.0f;
-            {
-                float s0[32], s1[32];
-                tmem_ld_32x32b_x32(tmem_s, s0);
-                tmem_ld_32x32b_x32(tmem_s + 32, s1);
-                tmem_wait_ld();
+    int st = 0;
+    uint32_t full_phase = 0;
+    for (int iter = 0; iter < num_iters; ++iter) {
+        mbarrier_wait(&smem.k_full[st], full_phase);
 
-                if (is_head) {
-                    float m_ij = -1e38f;
-                    #pragma unroll
-                    for (int c = 0; c < 32; ++c) {
-                        float v = smem.valid_smem[st][c] ? (s0[c] * sm_scale_log2) : -1e38f;
-                        s0[c] = v;
-                        m_ij = fmaxf(m_ij, v);
-                    }
-                    #pragma unroll
-                    for (int c = 0; c < 32; ++c) {
-                        float v = smem.valid_smem[st][c + 32] ? (s1[c] * sm_scale_log2) : -1e38f;
-                        s1[c] = v;
-                        m_ij = fmaxf(m_ij, v);
-                    }
-
-                    float m_new = fmaxf(m_i, m_ij);
-                    alpha = (l_i > 0.0f) ? fast_exp2f(m_i - m_new) : 0.0f;
-                    float sum_p = 0.0f;
-                    const int h7 = lane & 7;
-                    __nv_bfloat16* p_row = smem.p_buf + lane * 64;
-
-                    #pragma unroll
-                    for (int c = 0; c < 32; c += 2) {
-                        float p0 = smem.valid_smem[st][c] ? fast_exp2f(s0[c] - m_new) : 0.0f;
-                        float p1 = smem.valid_smem[st][c + 1] ? fast_exp2f(s0[c + 1] - m_new) : 0.0f;
-                        sum_p += p0 + p1;
-                        const int sc = (c >> 3) ^ h7;
-                        *reinterpret_cast<__nv_bfloat162*>(p_row + sc * 8 + (c & 7)) =
-                            __floats2bfloat162_rn(p0, p1);
-                    }
-                    #pragma unroll
-                    for (int c = 0; c < 32; c += 2) {
-                        const int c2 = c + 32;
-                        float p0 = smem.valid_smem[st][c2] ? fast_exp2f(s1[c] - m_new) : 0.0f;
-                        float p1 = smem.valid_smem[st][c2 + 1] ? fast_exp2f(s1[c + 1] - m_new) : 0.0f;
-                        sum_p += p0 + p1;
-                        const int sc = (c2 >> 3) ^ h7;
-                        *reinterpret_cast<__nv_bfloat162*>(p_row + sc * 8 + (c2 & 7)) =
-                            __floats2bfloat162_rn(p0, p1);
-                    }
-                    l_i = l_i * alpha + sum_p;
-                    m_i = m_new;
-                }
-            }
-
-            // 2) Batched 64-col TMEM O rescale (6 waits instead of 12; skipped when alpha == 1!)
-            if (iter > 0 && __any_sync(0xffffffff, is_head && (alpha < 0.999999f))) {
-                #pragma unroll
-                for (int c64 = 0; c64 < 6; ++c64) {
-                    float va[32], vb[32];
-                    const uint32_t base = tmem_o0 + c64 * 64;
-                    tmem_ld_32x32b_x32(base, va);
-                    tmem_ld_32x32b_x32(base + 32, vb);
-                    tmem_wait_ld();
-                    #pragma unroll
-                    for (int j = 0; j < 32; ++j) {
-                        va[j] *= alpha;
-                        vb[j] *= alpha;
-                    }
-                    tmem_st_32x32b_x32(base, va);
-                    tmem_st_32x32b_x32(base + 32, vb);
-                }
-                tmem_wait_st();
-            }
-
-            __syncwarp();
-            if (lane == 0) {
-                mbarrier_arrive(&smem.p_ready);
-            }
-
-            // Rescale o_tail [16, 128] in SMEM while Warp 1 runs PV!
-            if (iter > 0 && is_head && alpha < 0.999999f) {
-                float4* ot = reinterpret_cast<float4*>(smem.o_tail[lane]);
-                #pragma unroll
-                for (int j = 0; j < 32; ++j) {
-                    float4 cur = ot[j];
-                    cur.x *= alpha; cur.y *= alpha; cur.z *= alpha; cur.w *= alpha;
-                    ot[j] = cur;
-                }
-            }
-
-            // 3) Wait for PV, batched 64-col read of tmem_pv_tail (2 waits instead of 4!)
-            mbarrier_wait(&smem.pv_done, iter & 1);
-            #pragma unroll
-            for (int c64 = 0; c64 < 2; ++c64) {
-                float pva[32], pvb[32];
-                const uint32_t base = tmem_pv_tail + c64 * 64;
-                tmem_ld_32x32b_x32(base, pva);
-                tmem_ld_32x32b_x32(base + 32, pvb);
-                tmem_wait_ld();
-                if (is_head) {
-                    float* dst = smem.o_tail[lane] + c64 * 64;
-                    #pragma unroll
-                    for (int j = 0; j < 32; ++j) dst[j] += pva[j];
-                    #pragma unroll
-                    for (int j = 0; j < 32; ++j) dst[j + 32] += pvb[j];
-                }
-            }
-            __syncwarp();
-            if (lane == 0) {
-                mbarrier_arrive(&smem.tail_read);
-            }
+        // 1) QK^T: [16, 128] @ [128, 64] -> s_acc[8][4]
+        float s_acc[8][4];
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            s_acc[nt][0] = 0.0f; s_acc[nt][1] = 0.0f; s_acc[nt][2] = 0.0f; s_acc[nt][3] = 0.0f;
         }
-
-        // Epilogue: Read O_tmem (384 cols) ONCE + o_tail (128 cols), normalize, store BF16!
-        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-        __nv_bfloat16* out_row = out_ptr + (static_cast<int64_t>(pid_t) * kH + lane) * kD;
 
         #pragma unroll
-        for (int c32 = 0; c32 < 12; ++c32) {
-            float v[32];
-            tmem_ld_32x32b_x32(tmem_o0 + c32 * 32, v);
-            tmem_wait_ld();
-            if (is_head) {
-                #pragma unroll
-                for (int j = 0; j < 32; j += 2) {
-                    *reinterpret_cast<__nv_bfloat162*>(out_row + c32 * 32 + j) =
-                        __floats2bfloat162_rn(v[j] * inv_l, v[j + 1] * inv_l);
-                }
+        for (int ks = 0; ks < 8; ++ks) {
+            const int dt = dt_base + (ks >> 2);
+            const __nv_bfloat16* k_tile = smem.k_buf[st][dt];
+            const int c8 = ((ks & 3) << 1) + ((lane >> 3) & 1);
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int n_row = nt * 8 + (lane & 7);
+                const int sc = c8 ^ (n_row & 7);
+                uint32_t b0, b1;
+                ldmatrix_x2(b0, b1, k_tile + n_row * 64 + sc * 8);
+                mma_m16n8k16_bf16(
+                    s_acc[nt][0], s_acc[nt][1], s_acc[nt][2], s_acc[nt][3],
+                    q_reg[ks][0], q_reg[ks][1], q_reg[ks][2], q_reg[ks][3],
+                    b0, b1
+                );
             }
         }
-        if (is_head) {
-            const float* ot = smem.o_tail[lane];
+
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int c0 = nt * 8 + tid4 * 2;
+            smem.s_reduce[warp_id][group][c0] = s_acc[nt][0];
+            smem.s_reduce[warp_id][group][c0 + 1] = s_acc[nt][1];
+            smem.s_reduce[warp_id][group + 8][c0] = s_acc[nt][2];
+            smem.s_reduce[warp_id][group + 8][c0 + 1] = s_acc[nt][3];
+        }
+        bar_sync_consumer();
+
+        // 2) 4-Head/Warp Register-Resident Online Softmax
+        const bool v0 = (smem.valid_smem[st][lane] != 0);
+        const bool v1 = (smem.valid_smem[st][lane + 32] != 0);
+        #pragma unroll
+        for (int hi = 0; hi < 4; ++hi) {
+            const int h = warp_id * 4 + hi;
+            float x0 = v0 ? (
+                smem.s_reduce[0][h][lane] + smem.s_reduce[1][h][lane] +
+                smem.s_reduce[2][h][lane] + smem.s_reduce[3][h][lane]
+            ) : -1e38f;
+            float x1 = v1 ? (
+                smem.s_reduce[0][h][lane + 32] + smem.s_reduce[1][h][lane + 32] +
+                smem.s_reduce[2][h][lane + 32] + smem.s_reduce[3][h][lane + 32]
+            ) : -1e38f;
+
+            float m_ij = fmaxf(x0, x1);
             #pragma unroll
-            for (int j = 0; j < 128; j += 2) {
-                *reinterpret_cast<__nv_bfloat162*>(out_row + 384 + j) =
-                    __floats2bfloat162_rn(ot[j] * inv_l, ot[j + 1] * inv_l);
+            for (int off = 16; off > 0; off >>= 1) {
+                m_ij = fmaxf(m_ij, __shfl_xor_sync(0xffffffff, m_ij, off));
             }
+            float m_new = fmaxf(m_i[hi], m_ij);
+            float alpha = (l_i[hi] > 0.0f) ? fast_exp2f(m_i[hi] - m_new) : 0.0f;
+            float p0 = v0 ? fast_exp2f(x0 - m_new) : 0.0f;
+            float p1 = v1 ? fast_exp2f(x1 - m_new) : 0.0f;
+
+            float sum_p = p0 + p1;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sum_p += __shfl_xor_sync(0xffffffff, sum_p, off);
+            }
+            l_i[hi] = l_i[hi] * alpha + sum_p;
+            m_i[hi] = m_new;
+
+            smem.p_smem[h][lane] = __float2bfloat16(p0);
+            smem.p_smem[h][lane + 32] = __float2bfloat16(p1);
+            if (lane == 0) {
+                smem.alpha_smem[h] = alpha;
+            }
+        }
+        bar_sync_consumer();
+
+        // 3) Rescale O_acc and compute PV: [16, 64] @ [64, 128]
+        const float alpha_r0 = smem.alpha_smem[group];
+        const float alpha_r8 = smem.alpha_smem[group + 8];
+        #pragma unroll
+        for (int nt = 0; nt < 16; ++nt) {
+            o_acc[nt][0] *= alpha_r0;
+            o_acc[nt][1] *= alpha_r0;
+            o_acc[nt][2] *= alpha_r8;
+            o_acc[nt][3] *= alpha_r8;
+        }
+
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            uint32_t pa0, pa1, pa2, pa3;
+            const int p_row = lane & 15;
+            const int p_col = ks * 16 + (lane >> 4) * 8;
+            ldmatrix_x4(pa0, pa1, pa2, pa3, &smem.p_smem[p_row][p_col]);
+
+            const int v_row = ks * 16 + (lane & 15);
+            const int v_row7 = v_row & 7;
+            #pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                const int dt = dt_base + (nt >> 3);
+                const int sc = (nt & 7) ^ v_row7;
+                uint32_t b0, b1;
+                ldmatrix_x2_trans(b0, b1, smem.k_buf[st][dt] + v_row * 64 + sc * 8);
+                mma_m16n8k16_bf16(
+                    o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3],
+                    pa0, pa1, pa2, pa3,
+                    b0, b1
+                );
+            }
+        }
+
+        bar_sync_consumer();
+        if (tid == 0) {
+            mbarrier_arrive(&smem.k_empty[st]);
+        }
+
+        if (++st == kStages) {
+            st = 0;
+            full_phase ^= 1u;
         }
     }
 
-    __syncthreads();
-    if (warp_id == 0) {
-        tmem_dealloc_1sm(tmem_base, 512);
+    // Epilogue
+    if (lane == 0) {
+        #pragma unroll
+        for (int hi = 0; hi < 4; ++hi) {
+            const int h = warp_id * 4 + hi;
+            const float l = l_i[hi];
+            smem.inv_l_smem[h] = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        }
+    }
+    bar_sync_consumer();
+
+    const float inv_r0 = smem.inv_l_smem[group];
+    const float inv_r8 = smem.inv_l_smem[group + 8];
+    __nv_bfloat16* out_row0 = out_ptr + (static_cast<int64_t>(pid_t) * kH + group) * kD + d_warp_base;
+    __nv_bfloat16* out_row8 = out_ptr + (static_cast<int64_t>(pid_t) * kH + group + 8) * kD + d_warp_base;
+
+    #pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        const int c = nt * 8 + tid4 * 2;
+        *reinterpret_cast<__nv_bfloat162*>(out_row0 + c) =
+            __floats2bfloat162_rn(o_acc[nt][0] * inv_r0, o_acc[nt][1] * inv_r0);
+        *reinterpret_cast<__nv_bfloat162*>(out_row8 + c) =
+            __floats2bfloat162_rn(o_acc[nt][2] * inv_r8, o_acc[nt][3] * inv_r8);
     }
 }
 
@@ -459,11 +408,11 @@ void dsa_sparse_mla_prefill_sm100_cuda(
     auto kv_c = kv_cache.reshape({-1, 512}).contiguous();
     auto idx_c = topk_indices.contiguous();
 
-    constexpr size_t smem_bytes = sizeof(lightops::dsa::FlashMLAStyleSmem);
+    constexpr size_t smem_bytes = sizeof(lightops::dsa::WarpSpec3StageMmaSmem);
     static bool smem_configured = false;
     if (!smem_configured) {
         cudaFuncSetAttribute(
-            lightops::dsa::dsa_sparse_mla_prefill_flashmla_kernel,
+            lightops::dsa::dsa_sparse_mla_prefill_warpspec_mma_kernel,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(smem_bytes)
         );
@@ -471,9 +420,9 @@ void dsa_sparse_mla_prefill_sm100_cuda(
     }
 
     auto stream = c10::cuda::getCurrentCUDAStream().stream();
-    lightops::dsa::dsa_sparse_mla_prefill_flashmla_kernel<<<
+    lightops::dsa::dsa_sparse_mla_prefill_warpspec_mma_kernel<<<
         dim3(static_cast<unsigned int>(T)),
-        dim3(320),
+        dim3(384),
         smem_bytes,
         stream
     >>>(
