@@ -35,12 +35,12 @@ ops:
     fallback: reference
 
   dsa_sparse_mla_prefill:
-    prefill: cuda
-    fallback: reference
+    prefill: triton
+    fallback: cuda
 
   dsa_sparse_mla_decode:
-    decode: cuda
-    fallback: reference
+    decode: triton
+    fallback: cuda
 
   fp8_block_gemm:
     default: cuda

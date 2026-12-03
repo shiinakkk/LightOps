@@ -70,8 +70,28 @@ __device__ __forceinline__ void block_radix_select_threshold_512(
         }
         __syncthreads();
 
-        // Build histogram (streaming over scores; only pass 0 touches all elements, passes 1-2 filter by prefix!)
-        for (int i = tid; i < n; i += 512) {
+        // Build histogram with vectorized float4 loads (4 floats per 128-bit transaction)
+        const int n_vec4 = n >> 2;
+        const float4* scores_v4 = reinterpret_cast<const float4*>(scores);
+        for (int vi = tid; vi < n_vec4; vi += 512) {
+            float4 fv = scores_v4[vi];
+            uint32_t k0 = fp32_to_ordered_u32(fv.x);
+            uint32_t k1 = fp32_to_ordered_u32(fv.y);
+            uint32_t k2 = fp32_to_ordered_u32(fv.z);
+            uint32_t k3 = fp32_to_ordered_u32(fv.w);
+            if (pass == 0) {
+                atomicAdd(&s_hist[(k0 >> shift) & bmask], 1u);
+                atomicAdd(&s_hist[(k1 >> shift) & bmask], 1u);
+                atomicAdd(&s_hist[(k2 >> shift) & bmask], 1u);
+                atomicAdd(&s_hist[(k3 >> shift) & bmask], 1u);
+            } else {
+                if ((k0 & pmask) == cur_prefix) atomicAdd(&s_hist[(k0 >> shift) & bmask], 1u);
+                if ((k1 & pmask) == cur_prefix) atomicAdd(&s_hist[(k1 >> shift) & bmask], 1u);
+                if ((k2 & pmask) == cur_prefix) atomicAdd(&s_hist[(k2 >> shift) & bmask], 1u);
+                if ((k3 & pmask) == cur_prefix) atomicAdd(&s_hist[(k3 >> shift) & bmask], 1u);
+            }
+        }
+        for (int i = (n_vec4 << 2) + tid; i < n; i += 512) {
             uint32_t key = fp32_to_ordered_u32(scores[i]);
             if (pass == 0 || ((key & pmask) == cur_prefix)) {
                 atomicAdd(&s_hist[(key >> shift) & bmask], 1u);
