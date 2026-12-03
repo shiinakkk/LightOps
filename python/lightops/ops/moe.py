@@ -11,3 +11,18 @@ register_isa(
 register_isa(
     OpISASpec(name="moe_unpermute", domain="moe", supported_dtypes=("bf16",))
 )
+register_isa(
+    OpISASpec(
+        name="mega_fp8_moe_ep",
+        domain="moe",
+        supported_dtypes=("fp8_e4m3",),
+        phases=("decode", "verify"),
+        fuses_from=(
+            "ep_dispatch",
+            "fp8_grouped_gemm_masked",
+            "silu_and_mul_fp8_quant",
+            "fp8_grouped_gemm_masked",
+            "ep_combine",
+        ),
+    )
+)

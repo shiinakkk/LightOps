@@ -117,3 +117,13 @@ def test_isa_registry_and_fusion_lookup(device: torch.device) -> None:
     lin_w = torch.randn((32, 64), dtype=torch.bfloat16, device=device)
     out = lightops.ops.bf16_gemm(emb, lin_w)
     assert out.shape == (3, 32)
+
+
+def test_fusion_rules_longest_match_order() -> None:
+    decode_rules = lightops.ops.list_fusion_rules(phase="decode")
+    assert decode_rules[0].target == "mega_fp8_moe_ep"
+    assert len(decode_rules[0].pattern) == 5
+
+    prefill_targets = [r.target for r in lightops.ops.list_fusion_rules(phase="prefill")]
+    assert "mega_fp8_moe_ep" not in prefill_targets
+    assert "mhc4_pre_norm_fp8_quant" in prefill_targets

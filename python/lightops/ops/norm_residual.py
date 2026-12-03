@@ -44,6 +44,15 @@ register_isa(
         supported_dtypes=("bf16",),
     )
 )
+register_isa(
+    OpISASpec(name="mhc4_pre", domain="norm_residual", supported_dtypes=("bf16",))
+)
+register_isa(
+    OpISASpec(name="silu_and_mul", domain="norm_residual", supported_dtypes=("bf16", "fp16"))
+)
+register_isa(
+    OpISASpec(name="fp8_dynamic_quant", domain="quant", supported_dtypes=("bf16", "fp16"))
+)
 
 _GATE_UP_SPEC = TensorSpec(
     name="gate_up",

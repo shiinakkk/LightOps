@@ -3,17 +3,27 @@
 import lightops.backends  # noqa: F401 - register all native backends on import
 
 from lightops.ops import comm, dsa, gemm, kda, memory, moe, spec  # noqa: F401
+from lightops.ops.fusion_rules import (
+    FusionRule,
+    get_fusion_rule,
+    list_fusion_rules,
+    register_fusion_rule,
+)
 from lightops.ops.isa import OpISASpec, find_fused_op, get_isa, list_isa, register_isa
 from lightops.ops.norm_residual import rms_norm, silu_and_mul_fp8_quant
 from lightops.ops.standard import bf16_gemm, embedding
 
 __all__ = [
+    "FusionRule",
     "OpISASpec",
     "bf16_gemm",
     "embedding",
     "find_fused_op",
+    "get_fusion_rule",
     "get_isa",
+    "list_fusion_rules",
     "list_isa",
+    "register_fusion_rule",
     "register_isa",
     "rms_norm",
     "silu_and_mul_fp8_quant",
