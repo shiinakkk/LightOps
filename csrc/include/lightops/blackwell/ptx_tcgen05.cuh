@@ -144,6 +144,27 @@ __device__ __forceinline__ void tcgen05_mma_f16_1sm(
 #endif
 }
 
+// BF16/FP16 UMMA (1-SM CTA group, kind::f16, A in TMEM, B in SMEM)
+__device__ __forceinline__ void tcgen05_mma_f16_1sm_ts(
+    uint32_t tmem_c,
+    uint32_t tmem_a,
+    uint64_t desc_b,
+    uint32_t idesc,
+    uint32_t accum_enable
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile(
+        "{\n\t"
+        ".reg .pred p;\n\t"
+        "setp.ne.b32 p, %4, 0;\n\t"
+        "tcgen05.mma.cta_group::1.kind::f16 [%0], [%1], %2, %3, p;\n\t"
+        "}\n"
+        :: "r"(tmem_c), "r"(tmem_a), "l"(desc_b), "r"(idesc), "r"(accum_enable)
+        : "memory"
+    );
+#endif
+}
+
 // Block-scaled FP8/FP6/FP4 UMMA (1-SM CTA group)
 __device__ __forceinline__ void tcgen05_mma_mxf8_1sm(
     uint32_t tmem_c,
@@ -285,6 +306,46 @@ __device__ __forceinline__ void tmem_st_32x32b_x32(
            "f"(r[24]), "f"(r[25]), "f"(r[26]), "f"(r[27]),
            "f"(r[28]), "f"(r[29]), "f"(r[30]), "f"(r[31])
         : "memory"
+    );
+#endif
+}
+
+// Load 8 FP32 registers from TMEM using 16x256b.x2 layout (supports row_off = 0 or 16!).
+// Covers 16 datapaths x 16 columns (2 chunks of 8 cols).
+__device__ __forceinline__ void tmem_ld_16x256b_x2(
+    uint32_t tmem_addr,
+    float (&r)[8]
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile(
+        "tcgen05.ld.sync.aligned.16x256b.x2.b32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+        : "=f"(r[0]), "=f"(r[1]), "=f"(r[2]), "=f"(r[3]),
+          "=f"(r[4]), "=f"(r[5]), "=f"(r[6]), "=f"(r[7])
+        : "r"(tmem_addr)
+    );
+#endif
+}
+
+// Load 16 FP32 registers from TMEM using 16x256b.x4 layout (supports row_off = 0 or 16!).
+// Covers 16 datapaths x 32 columns:
+//   group = lane >> 2 (0..7 -> rows group and group + 8)
+//   tid4  = lane & 3  (0..3 -> 2 cols per tid4 per 8-col chunk)
+//   For chunk k in 0..3: r[k*4+0..1] = row group, cols k*8+tid4*2..+1
+//                        r[k*4+2..3] = row group+8, cols k*8+tid4*2..+1
+__device__ __forceinline__ void tmem_ld_16x256b_x4(
+    uint32_t tmem_addr,
+    float (&r)[16]
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile(
+        "tcgen05.ld.sync.aligned.16x256b.x4.b32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];\n"
+        : "=f"(r[0]), "=f"(r[1]), "=f"(r[2]), "=f"(r[3]),
+          "=f"(r[4]), "=f"(r[5]), "=f"(r[6]), "=f"(r[7]),
+          "=f"(r[8]), "=f"(r[9]), "=f"(r[10]), "=f"(r[11]),
+          "=f"(r[12]), "=f"(r[13]), "=f"(r[14]), "=f"(r[15])
+        : "r"(tmem_addr)
     );
 #endif
 }

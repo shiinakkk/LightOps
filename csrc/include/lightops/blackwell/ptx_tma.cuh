@@ -40,6 +40,19 @@ __device__ __forceinline__ void mbarrier_arrive(uint64_t* bar) {
 #endif
 }
 
+__device__ __forceinline__ void fence_mbarrier_init_cluster() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void cp_async_mbarrier_arrive_noinc(uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    uint32_t addr = smem_ptr_to_u32(bar);
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n" :: "r"(addr) : "memory");
+#endif
+}
+
 __device__ __forceinline__ void mbarrier_wait(uint64_t* bar, uint32_t phase) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     uint32_t addr = smem_ptr_to_u32(bar);
@@ -152,6 +165,46 @@ __device__ __forceinline__ void tma_store_wait_group() {
 __device__ __forceinline__ void fence_proxy_async_shared() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+#endif
+}
+
+// SM90 / SM100 / SM103 Cluster & Distributed Shared Memory (DSMEM) primitives
+__device__ __forceinline__ uint32_t cluster_cta_rank() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    uint32_t r;
+    asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(r));
+    return r;
+#else
+    return 0;
+#endif
+}
+
+__device__ __forceinline__ void cluster_sync() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("barrier.cluster.arrive.aligned;\n"
+                 "barrier.cluster.wait.aligned;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void* dsmem_map_ptr(void* local_smem_ptr, uint32_t peer_rank) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    void* peer_ptr;
+    asm volatile("mapa.u64 %0, %1, %2;\n"
+                 : "=l"(peer_ptr) : "l"(local_smem_ptr), "r"(peer_rank));
+    return peer_ptr;
+#else
+    return local_smem_ptr;
+#endif
+}
+
+__device__ __forceinline__ void mbarrier_arrive_remote(uint64_t* local_bar, uint32_t peer_rank) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    uint32_t local_addr = smem_ptr_to_u32(local_bar);
+    uint32_t remote_addr;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n"
+                 : "=r"(remote_addr) : "r"(local_addr), "r"(peer_rank));
+    asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];\n"
+                 :: "r"(remote_addr) : "memory");
 #endif
 }
 

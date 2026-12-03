@@ -35,8 +35,8 @@ ops:
     fallback: cuda
 
   dsa_sparse_mla_prefill:
-    prefill: triton
-    fallback: cuda
+    prefill: cuda
+    fallback: triton
 
   dsa_sparse_mla_decode:
     decode: triton
