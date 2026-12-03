@@ -56,6 +56,22 @@ void fp8_block_gemm_sm100_cuda(
     const torch::Tensor& sfb_packed,
     torch::Tensor& out
 );
+void fp8_grouped_gemm_contiguous_sm100_cuda(
+    const torch::Tensor& a,
+    const torch::Tensor& sfa_packed,
+    const torch::Tensor& b,
+    const torch::Tensor& sfb_packed,
+    const torch::Tensor& m_indices,
+    torch::Tensor& out
+);
+void fp8_grouped_gemm_masked_sm100_cuda(
+    const torch::Tensor& a,
+    const torch::Tensor& sfa_packed,
+    const torch::Tensor& b,
+    const torch::Tensor& sfb_packed,
+    const torch::Tensor& masked_m,
+    torch::Tensor& out
+);
 #endif
 
 }  // namespace lightops
@@ -70,6 +86,8 @@ TORCH_LIBRARY(_lightops_C, m) {
     m.def("fp8_block_gemm_decode(Tensor a, Tensor a_scale, Tensor b, Tensor b_scale, Tensor(a!) out) -> ()");
     m.def("pack_sf_ue8m0(Tensor scale, Tensor(a!) out_packed, bool is_b_128x128) -> ()");
     m.def("fp8_block_gemm_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor(a!) out) -> ()");
+    m.def("fp8_grouped_gemm_contiguous_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor m_indices, Tensor(a!) out) -> ()");
+    m.def("fp8_grouped_gemm_masked_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor masked_m, Tensor(a!) out) -> ()");
 #endif
 }
 
@@ -83,6 +101,8 @@ TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
     m.impl("fp8_block_gemm_decode", &lightops::fp8_block_gemm_decode_cuda);
     m.impl("pack_sf_ue8m0", &lightops::pack_sf_ue8m0_cuda);
     m.impl("fp8_block_gemm_sm100", &lightops::fp8_block_gemm_sm100_cuda);
+    m.impl("fp8_grouped_gemm_contiguous_sm100", &lightops::fp8_grouped_gemm_contiguous_sm100_cuda);
+    m.impl("fp8_grouped_gemm_masked_sm100", &lightops::fp8_grouped_gemm_masked_sm100_cuda);
 #endif
 }
 

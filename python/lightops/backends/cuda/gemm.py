@@ -53,3 +53,95 @@ def fp8_block_gemm_cuda(
 
     torch.ops._lightops_C.fp8_block_gemm_sm100(a, sfa_packed, b, sfb_packed, out)
     return out
+
+
+@register_kernel(
+    op="fp8_grouped_gemm_contiguous",
+    backend="cuda",
+    arches=("sm103", "sm100"),
+    dtypes=("fp8_e4m3",),
+    phases=("prefill", "decode", "verify"),
+    priority=95,
+    graph_safe=True,
+    source="LightOps native Blackwell tcgen05 GroupedContiguous FP8 GEMM",
+)
+def fp8_grouped_gemm_contiguous_cuda(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    b: torch.Tensor,
+    b_scale: torch.Tensor,
+    m_indices: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    import lightops._lightops_C  # noqa: F401
+
+    m_total, k = a.shape
+    g, n, _ = b.shape
+    if out is None:
+        out = torch.empty((m_total, n), dtype=torch.bfloat16, device=a.device)
+    if m_total == 0:
+        return out
+
+    k_sf = (k // 128 + 3) // 4
+    if a_scale.dtype == torch.int32:
+        sfa_packed = a_scale
+    else:
+        sfa_packed = torch.empty((k_sf, m_total), dtype=torch.int32, device=a.device)
+        torch.ops._lightops_C.pack_sf_ue8m0(a_scale, sfa_packed, False)
+
+    if b_scale.dtype == torch.int32:
+        sfb_packed = b_scale
+    else:
+        sfb_packed = torch.empty((k_sf, g * n), dtype=torch.int32, device=b.device)
+        torch.ops._lightops_C.pack_sf_ue8m0(b_scale, sfb_packed, True)
+
+    torch.ops._lightops_C.fp8_grouped_gemm_contiguous_sm100(
+        a, sfa_packed, b, sfb_packed, m_indices, out
+    )
+    return out
+
+
+@register_kernel(
+    op="fp8_grouped_gemm_masked",
+    backend="cuda",
+    arches=("sm103", "sm100"),
+    dtypes=("fp8_e4m3",),
+    phases=("decode", "verify", "prefill"),
+    priority=95,
+    graph_safe=True,
+    source="LightOps native Blackwell tcgen05 GroupedMasked FP8 GEMM (CUDA Graph safe)",
+)
+def fp8_grouped_gemm_masked_cuda(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    b: torch.Tensor,
+    b_scale: torch.Tensor,
+    masked_m: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    import lightops._lightops_C  # noqa: F401
+
+    g, m_max, k = a.shape
+    n = b.shape[1]
+    if out is None:
+        out = torch.empty((g, m_max, n), dtype=torch.bfloat16, device=a.device)
+    if g == 0 or m_max == 0:
+        return out
+
+    k_sf = (k // 128 + 3) // 4
+    if a_scale.dtype == torch.int32:
+        sfa_packed = a_scale
+    else:
+        sfa_packed = torch.empty((k_sf, g * m_max), dtype=torch.int32, device=a.device)
+        torch.ops._lightops_C.pack_sf_ue8m0(a_scale, sfa_packed, False)
+
+    if b_scale.dtype == torch.int32:
+        sfb_packed = b_scale
+    else:
+        sfb_packed = torch.empty((k_sf, g * n), dtype=torch.int32, device=b.device)
+        torch.ops._lightops_C.pack_sf_ue8m0(b_scale, sfb_packed, True)
+
+    torch.ops._lightops_C.fp8_grouped_gemm_masked_sm100(
+        a, sfa_packed, b, sfb_packed, masked_m, out
+    )
+    return out

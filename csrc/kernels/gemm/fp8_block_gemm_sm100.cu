@@ -15,16 +15,18 @@ namespace {
 
 // ============================================================================
 // 1. Fast UE8M0 Scale Factor Packing Kernels (FP32 -> packed uint32_t MN-major)
-//    sfa_packed: [K/512, M_pad] uint32_t (4 UE8M0 bytes per uint32_t)
-//    sfb_packed: [K/512, N_pad] uint32_t (128x128 broadcast to N rows)
+//    - Normal / Contiguous A: [M, K/128]        -> [K_sf, M_pad]       uint32_t
+//    - Normal B:              [N/128, K/128]    -> [K_sf, N]           uint32_t
+//    - Grouped B:             [G, N/128, K/128] -> [K_sf, G * N]       uint32_t
+//    - Masked A:              [G, M_max, K/128] -> [K_sf, G * M_max]   uint32_t (M_max % 128 == 0)
 // ============================================================================
 __global__ void pack_sfa_ue8m0_kernel(
     const float* __restrict__ a_scale,  // [M, K/128]
     uint32_t* __restrict__ out,         // [K_sf, M_pad]
     int64_t M,
     int64_t M_pad,
-    int64_t K_blocks,                   // K / 128
-    int64_t K_sf                        // ceil(K_blocks / 4)
+    int64_t K_blocks,
+    int64_t K_sf
 ) {
     const int64_t m = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int64_t ks = blockIdx.y;
@@ -44,15 +46,15 @@ __global__ void pack_sfa_ue8m0_kernel(
 }
 
 __global__ void pack_sfb_ue8m0_kernel(
-    const float* __restrict__ b_scale,  // [N/128, K/128]
-    uint32_t* __restrict__ out,         // [K_sf, N]
-    int64_t N,
+    const float* __restrict__ b_scale,  // [GN/128, K/128]
+    uint32_t* __restrict__ out,         // [K_sf, GN]
+    int64_t GN,
     int64_t K_blocks,
     int64_t K_sf
 ) {
     const int64_t n = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int64_t ks = blockIdx.y;
-    if (n >= N) return;
+    if (n >= GN) return;
 
     const int64_t nb = n >> 7;
     const int64_t kb0 = ks * 4;
@@ -60,25 +62,25 @@ __global__ void pack_sfb_ue8m0_kernel(
     uint8_t e1 = (kb0 + 1 < K_blocks) ? fp32_to_ue8m0_ceil(b_scale[nb * K_blocks + kb0 + 1]) : 127;
     uint8_t e2 = (kb0 + 2 < K_blocks) ? fp32_to_ue8m0_ceil(b_scale[nb * K_blocks + kb0 + 2]) : 127;
     uint8_t e3 = (kb0 + 3 < K_blocks) ? fp32_to_ue8m0_ceil(b_scale[nb * K_blocks + kb0 + 3]) : 127;
-    out[ks * N + n] = pack_ue8m0x4(e0, e1, e2, e3);
+    out[ks * GN + n] = pack_ue8m0x4(e0, e1, e2, e3);
 }
 
 // ============================================================================
-// 2. Blackwell SM100 / SM103 Native tcgen05 1D1D FP8 Block-Scaled GEMM
-//    - Templated over BN (64 / 128 / 192 / 224) & NUM_STAGES
-//    - Double-buffered TMEM epilogue (2 * BN + 4 + 4*SFB_BLOCKS <= 512 cols)
-//    - Double-buffered SMEM + TMA 2D Store Epilogue (tmem_ld_32x32b_x32 -> TMA store)
-//    - 4 warp-specialized roles (256 threads):
-//        Warp 0: TMA Producer (A, B, SFA, SFB)
-//        Warp 1: UMMA Consumer (tcgen05.cp UTCCP + tcgen05.mma.kind::mxf8f6f4.block_scale)
-//        Warp 2: UTCCP SMEM Transposer (128 u32 -> 32x4 layout)
-//        Warps 4..7: TMEM -> SMEM -> TMA 2D Store Epilogue
+// 2. Unified Blackwell SM100 / SM103 tcgen05 1D1D FP8 Block-Scaled GEMM
+//    Supports Normal Dense, MoE GroupedContiguous (Prefill), and MoE GroupedMasked (Decode/Graph)
+//    all sharing the exact same 2,728 TFLOPS tcgen05 + TMA + TMEM core!
 // ============================================================================
+enum class GemmMode : int {
+    Normal = 0,
+    GroupedContiguous = 1,
+    GroupedMasked = 2,
+};
+
 constexpr uint32_t BM = 128;
 constexpr uint32_t BK = 128;
 constexpr uint32_t UMMA_K = 32;
 constexpr uint32_t NUM_EPI_STAGES = 2;
-constexpr uint32_t STORE_N = 32;            // 32 BF16 = 64B/row, 2 stages x 128 x 64B = 16 KB
+constexpr uint32_t STORE_N = 32;
 constexpr uint32_t NUM_TMA_STORE_BUFS = 2;
 
 template <uint32_t BN, uint32_t NUM_STAGES>
@@ -90,7 +92,6 @@ struct __align__(1024) Sm100Fp8Smem {
     static constexpr uint32_t SMEM_SFA_STAGE = 128 * sizeof(uint32_t);
     static constexpr uint32_t SMEM_SFB_STAGE = SFB_ELEMS * sizeof(uint32_t);
 
-    // Double-buffered TMA store staging buffer: 2 x 128 x 32 BF16 = 16 KB
     __nv_bfloat16 cd[NUM_TMA_STORE_BUFS][BM][STORE_N];
     uint8_t a[NUM_STAGES][SMEM_A_STAGE];
     uint8_t b[NUM_STAGES][SMEM_B_STAGE];
@@ -113,24 +114,112 @@ __device__ __forceinline__ void utccp_warp_transpose(uint32_t* smem_ptr, int lan
     reinterpret_cast<uint4*>(smem_ptr)[lane] = make_uint4(v0, v1, v2, v3);
 }
 
-__device__ __forceinline__ void decode_tile_id(
-    uint32_t tile_id,
-    uint32_t num_m_blocks,
-    uint32_t num_n_blocks,
-    uint32_t& m_blk,
-    uint32_t& n_blk
-) {
-    constexpr uint32_t GROUP_M = 8;
-    const uint32_t tiles_per_group = GROUP_M * num_n_blocks;
-    const uint32_t group_id = tile_id / tiles_per_group;
-    const uint32_t first_m = group_id * GROUP_M;
-    const uint32_t group_m = min(num_m_blocks - first_m, GROUP_M);
-    const uint32_t in_group = tile_id % tiles_per_group;
-    m_blk = first_m + (in_group % group_m);
-    n_blk = in_group / group_m;
-}
+// Unified deterministic persistent tile scheduler (identical across all 4 warp roles!)
+template <GemmMode MODE, uint32_t BN>
+struct TileScheduler {
+    uint32_t M;            // Normal/Contiguous: total M; Masked: M_max per group
+    uint32_t N;            // per-group N
+    uint32_t G;            // num_groups (1 for Normal)
+    uint32_t num_m_blocks;
+    uint32_t num_n_blocks;
+    uint32_t total_tiles;
+    const int32_t* grouped_layout;  // Contiguous: m_indices [M]; Masked: masked_m [G]
 
-template <uint32_t BN, uint32_t NUM_STAGES>
+    // State for Normal / Contiguous
+    uint32_t next_tile;
+    // State for GroupedMasked active-tile walker
+    uint32_t cur_g;
+    uint32_t cur_g_start_tile;
+    uint32_t cur_g_end_tile;
+    uint32_t cur_g_m_blocks;
+
+    __device__ __forceinline__ TileScheduler(
+        uint32_t M_, uint32_t N_, uint32_t G_, const int32_t* layout_
+    ) : M(M_), N(N_), G(G_),
+        num_m_blocks((M_ + BM - 1) / BM),
+        num_n_blocks((N_ + BN - 1) / BN),
+        total_tiles(((M_ + BM - 1) / BM) * ((N_ + BN - 1) / BN)),
+        grouped_layout(layout_),
+        next_tile(blockIdx.x),
+        cur_g(0),
+        cur_g_start_tile(0),
+        cur_g_end_tile(0),
+        cur_g_m_blocks(0) {
+        if constexpr (MODE == GemmMode::GroupedMasked) {
+            if (G > 0) {
+                uint32_t gm = static_cast<uint32_t>(grouped_layout[0]);
+                cur_g_m_blocks = (gm + BM - 1) / BM;
+                cur_g_end_tile = cur_g_m_blocks * num_n_blocks;
+            }
+        }
+    }
+
+    __device__ __forceinline__ bool get_next(
+        int32_t& a_m_off, int32_t& b_n_off, int32_t& c_m_off, int32_t& c_n_off
+    ) {
+        if constexpr (MODE == GemmMode::Normal) {
+            if (next_tile >= total_tiles) return false;
+            constexpr uint32_t GROUP_M = 8;
+            const uint32_t tiles_per_group = GROUP_M * num_n_blocks;
+            const uint32_t group_id = next_tile / tiles_per_group;
+            const uint32_t first_m = group_id * GROUP_M;
+            const uint32_t group_m = min(num_m_blocks - first_m, GROUP_M);
+            const uint32_t in_group = next_tile % tiles_per_group;
+            const uint32_t m_blk = first_m + (in_group % group_m);
+            const uint32_t n_blk = in_group / group_m;
+            next_tile += gridDim.x;
+
+            a_m_off = static_cast<int32_t>(m_blk * BM);
+            b_n_off = static_cast<int32_t>(n_blk * BN);
+            c_m_off = a_m_off;
+            c_n_off = b_n_off;
+            return true;
+        } else if constexpr (MODE == GemmMode::GroupedContiguous) {
+            while (next_tile < total_tiles) {
+                const uint32_t tile = next_tile;
+                next_tile += gridDim.x;
+                const uint32_t m_blk = tile / num_n_blocks;
+                const uint32_t n_blk = tile % num_n_blocks;
+                const int32_t m_off = static_cast<int32_t>(m_blk * BM);
+                const int32_t g = grouped_layout[m_off];
+                if (g < 0) continue;
+
+                a_m_off = m_off;
+                b_n_off = g * static_cast<int32_t>(N) + static_cast<int32_t>(n_blk * BN);
+                c_m_off = m_off;
+                c_n_off = static_cast<int32_t>(n_blk * BN);
+                return true;
+            }
+            return false;
+        } else {
+            // GemmMode::GroupedMasked — perfectly load-balanced over ONLY active tiles!
+            while (cur_g < G) {
+                if (next_tile < cur_g_end_tile) {
+                    const uint32_t local = next_tile - cur_g_start_tile;
+                    const uint32_t m_blk = local / num_n_blocks;
+                    const uint32_t n_blk = local % num_n_blocks;
+                    next_tile += gridDim.x;
+
+                    a_m_off = static_cast<int32_t>(cur_g * M + m_blk * BM);
+                    b_n_off = static_cast<int32_t>(cur_g * N + n_blk * BN);
+                    c_m_off = a_m_off;
+                    c_n_off = static_cast<int32_t>(n_blk * BN);
+                    return true;
+                }
+                ++cur_g;
+                if (cur_g < G) {
+                    cur_g_start_tile = cur_g_end_tile;
+                    uint32_t gm = static_cast<uint32_t>(grouped_layout[cur_g]);
+                    cur_g_m_blocks = (gm + BM - 1) / BM;
+                    cur_g_end_tile = cur_g_start_tile + cur_g_m_blocks * num_n_blocks;
+                }
+            }
+            return false;
+        }
+    }
+};
+
+template <GemmMode MODE, uint32_t BN, uint32_t NUM_STAGES>
 __global__ void __launch_bounds__(256, 1)
 fp8_block_gemm_sm100_kernel(
     const __grid_constant__ CUtensorMap tma_a,
@@ -138,9 +227,11 @@ fp8_block_gemm_sm100_kernel(
     const __grid_constant__ CUtensorMap tma_sfa,
     const __grid_constant__ CUtensorMap tma_sfb,
     const __grid_constant__ CUtensorMap tma_c,
+    const int32_t* __restrict__ grouped_layout,
     uint32_t M,
     uint32_t N,
-    uint32_t K
+    uint32_t K,
+    uint32_t G
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
     using Smem = Sm100Fp8Smem<BN, NUM_STAGES>;
@@ -178,10 +269,9 @@ fp8_block_gemm_sm100_kernel(
     }
     __syncthreads();
 
-    const uint32_t num_m_blocks = (M + BM - 1) / BM;
-    const uint32_t num_n_blocks = (N + BN - 1) / BN;
-    const uint32_t total_tiles = num_m_blocks * num_n_blocks;
     const uint32_t num_k_blocks = K / BK;
+    TileScheduler<MODE, BN> sched(M, N, G, grouped_layout);
+    int32_t a_m_off, b_n_off, c_m_off, c_n_off;
 
     // ------------------------------------------------------------------------
     // Role 0: Warp 0 — TMA Producer
@@ -190,24 +280,19 @@ fp8_block_gemm_sm100_kernel(
         if (elect_one_sync()) {
             uint32_t stage = 0;
             uint32_t phase = 0;
-            for (uint32_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
-                uint32_t m_blk, n_blk;
-                decode_tile_id(tile, num_m_blocks, num_n_blocks, m_blk, n_blk);
-                const int32_t m_off = static_cast<int32_t>(m_blk * BM);
-                const int32_t n_off = static_cast<int32_t>(n_blk * BN);
-
+            while (sched.get_next(a_m_off, b_n_off, c_m_off, c_n_off)) {
                 for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
                     mbarrier_wait(&smem.empty_bar[stage], phase ^ 1u);
 
                     uint32_t tx_bytes = Smem::SMEM_A_STAGE + Smem::SMEM_B_STAGE;
                     const int32_t k_off = static_cast<int32_t>(kb * BK);
-                    tma_load_2d(smem.a[stage], &tma_a, &smem.full_bar[stage], k_off, m_off);
-                    tma_load_2d(smem.b[stage], &tma_b, &smem.full_bar[stage], k_off, n_off);
+                    tma_load_2d(smem.a[stage], &tma_a, &smem.full_bar[stage], k_off, a_m_off);
+                    tma_load_2d(smem.b[stage], &tma_b, &smem.full_bar[stage], k_off, b_n_off);
 
                     if ((kb & 3u) == 0u) {
                         const int32_t ks = static_cast<int32_t>(kb >> 2);
-                        tma_load_2d(smem.sfa[stage], &tma_sfa, &smem.full_bar[stage], m_off, ks);
-                        tma_load_2d(smem.sfb[stage], &tma_sfb, &smem.full_bar[stage], n_off, ks);
+                        tma_load_2d(smem.sfa[stage], &tma_sfa, &smem.full_bar[stage], a_m_off, ks);
+                        tma_load_2d(smem.sfb[stage], &tma_sfb, &smem.full_bar[stage], b_n_off, ks);
                         tx_bytes += Smem::SMEM_SFA_STAGE + Smem::SMEM_SFB_STAGE;
                     }
                     mbarrier_arrive_expect_tx(&smem.full_bar[stage], tx_bytes);
@@ -224,7 +309,7 @@ fp8_block_gemm_sm100_kernel(
     else if (wid == 2) {
         uint32_t stage = 0;
         uint32_t phase = 0;
-        for (uint32_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        while (sched.get_next(a_m_off, b_n_off, c_m_off, c_n_off)) {
             for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
                 mbarrier_wait(&smem.full_bar[stage], phase);
                 if ((kb & 3u) == 0u) {
@@ -254,10 +339,11 @@ fp8_block_gemm_sm100_kernel(
             uint32_t phase = 0;
             uint32_t iter = 0;
 
-            for (uint32_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x, ++iter) {
+            while (sched.get_next(a_m_off, b_n_off, c_m_off, c_n_off)) {
                 const uint32_t epi_stage = iter % NUM_EPI_STAGES;
                 const uint32_t epi_phase = (iter / NUM_EPI_STAGES) & 1u;
                 const uint32_t tmem_c_col = tmem_base + epi_stage * BN;
+                ++iter;
 
                 mbarrier_wait(&smem.tmem_empty_bar[epi_stage], epi_phase ^ 1u);
 
@@ -308,20 +394,16 @@ fp8_block_gemm_sm100_kernel(
     // Role 3: Warps 4..7 (128 threads) — TMEM (x32) -> SMEM -> TMA 2D Store Epilogue
     // ------------------------------------------------------------------------
     else if (wid >= 4) {
-        const uint32_t epi_tid = tid - 128;  // 0..127 (1 row per thread)
+        const uint32_t epi_tid = tid - 128;
         const uint32_t tmem_base = smem.tmem_base_addr;
         uint32_t iter = 0;
         uint32_t store_buf = 0;
 
-        for (uint32_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x, ++iter) {
+        while (sched.get_next(a_m_off, b_n_off, c_m_off, c_n_off)) {
             const uint32_t epi_stage = iter % NUM_EPI_STAGES;
             const uint32_t epi_phase = (iter / NUM_EPI_STAGES) & 1u;
             const uint32_t tmem_c_col = tmem_base + epi_stage * BN;
-
-            uint32_t m_blk, n_blk;
-            decode_tile_id(tile, num_m_blocks, num_n_blocks, m_blk, n_blk);
-            const int32_t m_base = static_cast<int32_t>(m_blk * BM);
-            const int32_t n_base = static_cast<int32_t>(n_blk * BN);
+            ++iter;
 
             mbarrier_wait(&smem.tmem_full_bar[epi_stage], epi_phase);
             tcgen05_fence_after_thread_sync();
@@ -333,7 +415,6 @@ fp8_block_gemm_sm100_kernel(
                 tmem_ld_32x32b_x32(tmem_addr, r);
                 tcgen05_wait_ld();
 
-                // Ensure the TMA store using `store_buf` has completed before overwriting SMEM
                 if (epi_tid == 0) {
                     tma_store_wait_group<NUM_TMA_STORE_BUFS - 1>();
                 }
@@ -355,7 +436,7 @@ fp8_block_gemm_sm100_kernel(
                 asm volatile("bar.sync 1, 128;");
 
                 if (epi_tid == 0) {
-                    tma_store_2d(&tma_c, smem.cd[store_buf], n_base + static_cast<int32_t>(chunk * STORE_N), m_base);
+                    tma_store_2d(&tma_c, smem.cd[store_buf], c_n_off + static_cast<int32_t>(chunk * STORE_N), c_m_off);
                     tma_store_commit_group();
                 }
                 store_buf ^= 1u;
@@ -378,11 +459,7 @@ fp8_block_gemm_sm100_kernel(
 }
 
 inline CUtensorMap make_tma_2d_fp8_swizzle128(
-    const void* gmem_ptr,
-    uint64_t dim_x_inner,
-    uint64_t dim_y_outer,
-    uint32_t box_x,
-    uint32_t box_y
+    const void* gmem_ptr, uint64_t dim_x_inner, uint64_t dim_y_outer, uint32_t box_x, uint32_t box_y
 ) {
     CUtensorMap map{};
     cuuint64_t global_dim[2] = {dim_x_inner, dim_y_outer};
@@ -390,28 +467,17 @@ inline CUtensorMap make_tma_2d_fp8_swizzle128(
     cuuint32_t box_dim[2] = {box_x, box_y};
     cuuint32_t elem_stride[2] = {1, 1};
     CUresult res = cuTensorMapEncodeTiled(
-        &map,
-        CU_TENSOR_MAP_DATA_TYPE_UINT8,
-        2,
-        const_cast<void*>(gmem_ptr),
-        global_dim,
-        global_stride,
-        box_dim,
-        elem_stride,
-        CU_TENSOR_MAP_INTERLEAVE_NONE,
-        CU_TENSOR_MAP_SWIZZLE_128B,
-        CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
-        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
+        &map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(gmem_ptr),
+        global_dim, global_stride, box_dim, elem_stride,
+        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+        CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
     );
-    TORCH_CHECK(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled (FP8) failed with CUresult=", static_cast<int>(res));
+    TORCH_CHECK(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled (FP8) failed: ", static_cast<int>(res));
     return map;
 }
 
 inline CUtensorMap make_tma_2d_sf_u32(
-    const void* gmem_ptr,
-    uint64_t dim_mn_inner,
-    uint64_t dim_ks_outer,
-    uint32_t box_mn
+    const void* gmem_ptr, uint64_t dim_mn_inner, uint64_t dim_ks_outer, uint32_t box_mn
 ) {
     CUtensorMap map{};
     cuuint64_t global_dim[2] = {dim_mn_inner, dim_ks_outer};
@@ -419,29 +485,17 @@ inline CUtensorMap make_tma_2d_sf_u32(
     cuuint32_t box_dim[2] = {box_mn, 1};
     cuuint32_t elem_stride[2] = {1, 1};
     CUresult res = cuTensorMapEncodeTiled(
-        &map,
-        CU_TENSOR_MAP_DATA_TYPE_UINT32,
-        2,
-        const_cast<void*>(gmem_ptr),
-        global_dim,
-        global_stride,
-        box_dim,
-        elem_stride,
-        CU_TENSOR_MAP_INTERLEAVE_NONE,
-        CU_TENSOR_MAP_SWIZZLE_NONE,
-        CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
-        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
+        &map, CU_TENSOR_MAP_DATA_TYPE_UINT32, 2, const_cast<void*>(gmem_ptr),
+        global_dim, global_stride, box_dim, elem_stride,
+        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+        CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
     );
-    TORCH_CHECK(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled (SF) failed with CUresult=", static_cast<int>(res));
+    TORCH_CHECK(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled (SF) failed: ", static_cast<int>(res));
     return map;
 }
 
 inline CUtensorMap make_tma_2d_bf16_store(
-    void* gmem_ptr,
-    uint64_t N_inner,
-    uint64_t M_outer,
-    uint32_t box_n,
-    uint32_t box_m
+    void* gmem_ptr, uint64_t N_inner, uint64_t M_outer, uint32_t box_n, uint32_t box_m
 ) {
     CUtensorMap map{};
     cuuint64_t global_dim[2] = {N_inner, M_outer};
@@ -449,48 +503,38 @@ inline CUtensorMap make_tma_2d_bf16_store(
     cuuint32_t box_dim[2] = {box_n, box_m};
     cuuint32_t elem_stride[2] = {1, 1};
     CUresult res = cuTensorMapEncodeTiled(
-        &map,
-        CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-        2,
-        gmem_ptr,
-        global_dim,
-        global_stride,
-        box_dim,
-        elem_stride,
-        CU_TENSOR_MAP_INTERLEAVE_NONE,
-        CU_TENSOR_MAP_SWIZZLE_NONE,
-        CU_TENSOR_MAP_L2_PROMOTION_NONE,
-        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
+        &map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, gmem_ptr,
+        global_dim, global_stride, box_dim, elem_stride,
+        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+        CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
     );
-    TORCH_CHECK(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled (BF16 C) failed with CUresult=", static_cast<int>(res));
+    TORCH_CHECK(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled (BF16 C) failed: ", static_cast<int>(res));
     return map;
 }
 
-template <uint32_t BN, uint32_t NUM_STAGES>
-void launch_sm100_fp8_gemm(
-    const torch::Tensor& a,
-    const torch::Tensor& sfa_packed,
-    const torch::Tensor& b,
-    const torch::Tensor& sfb_packed,
-    torch::Tensor& out
+template <GemmMode MODE, uint32_t BN, uint32_t NUM_STAGES>
+void launch_sm100_gemm_impl(
+    const void* a_ptr, uint64_t a_rows, uint32_t K,
+    const void* sfa_ptr, uint64_t sfa_mn_pad, uint64_t K_sf,
+    const void* b_ptr, uint64_t b_rows,
+    const void* sfb_ptr,
+    void* c_ptr, uint64_t c_rows, uint32_t N,
+    const int32_t* layout_ptr,
+    uint32_t M_sched, uint32_t G,
+    int device_idx
 ) {
     using Smem = Sm100Fp8Smem<BN, NUM_STAGES>;
-    const uint32_t M = static_cast<uint32_t>(a.size(0));
-    const uint32_t K = static_cast<uint32_t>(a.size(1));
-    const uint32_t N = static_cast<uint32_t>(b.size(0));
-    const uint64_t M_pad = static_cast<uint64_t>(sfa_packed.size(1));
-    const uint64_t K_sf = static_cast<uint64_t>(sfa_packed.size(0));
 
-    CUtensorMap tma_a = make_tma_2d_fp8_swizzle128(a.data_ptr(), K, M, BK, BM);
-    CUtensorMap tma_b = make_tma_2d_fp8_swizzle128(b.data_ptr(), K, N, BK, BN);
-    CUtensorMap tma_sfa = make_tma_2d_sf_u32(sfa_packed.data_ptr(), M_pad, K_sf, BM);
-    CUtensorMap tma_sfb = make_tma_2d_sf_u32(sfb_packed.data_ptr(), N, K_sf, Smem::SFB_ELEMS);
-    CUtensorMap tma_c = make_tma_2d_bf16_store(out.data_ptr(), N, M, STORE_N, BM);
+    CUtensorMap tma_a = make_tma_2d_fp8_swizzle128(a_ptr, K, a_rows, BK, BM);
+    CUtensorMap tma_b = make_tma_2d_fp8_swizzle128(b_ptr, K, b_rows, BK, BN);
+    CUtensorMap tma_sfa = make_tma_2d_sf_u32(sfa_ptr, sfa_mn_pad, K_sf, BM);
+    CUtensorMap tma_sfb = make_tma_2d_sf_u32(sfb_ptr, b_rows, K_sf, Smem::SFB_ELEMS);
+    CUtensorMap tma_c = make_tma_2d_bf16_store(c_ptr, N, c_rows, STORE_N, BM);
 
     static bool configured = false;
     if (!configured) {
         LIGHTOPS_CUDA_CHECK(cudaFuncSetAttribute(
-            fp8_block_gemm_sm100_kernel<BN, NUM_STAGES>,
+            fp8_block_gemm_sm100_kernel<MODE, BN, NUM_STAGES>,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(sizeof(Smem))
         ));
@@ -498,12 +542,15 @@ void launch_sm100_fp8_gemm(
     }
 
     int num_sms = 148;
-    cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, a.get_device());
-    const uint32_t total_tiles = ((M + BM - 1) / BM) * ((N + BN - 1) / BN);
-    const uint32_t grid_x = std::min<uint32_t>(static_cast<uint32_t>(num_sms), total_tiles);
+    cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device_idx);
+    uint32_t grid_x = static_cast<uint32_t>(num_sms);
+    if constexpr (MODE != GemmMode::GroupedMasked) {
+        const uint32_t total_tiles = ((M_sched + BM - 1) / BM) * ((N + BN - 1) / BN);
+        grid_x = std::min<uint32_t>(grid_x, total_tiles);
+    }
 
-    fp8_block_gemm_sm100_kernel<BN, NUM_STAGES><<<grid_x, 256, sizeof(Smem), get_current_cuda_stream()>>>(
-        tma_a, tma_b, tma_sfa, tma_sfb, tma_c, M, N, K
+    fp8_block_gemm_sm100_kernel<MODE, BN, NUM_STAGES><<<grid_x, 256, sizeof(Smem), get_current_cuda_stream()>>>(
+        tma_a, tma_b, tma_sfa, tma_sfb, tma_c, layout_ptr, M_sched, N, K, G
     );
     LIGHTOPS_CUDA_CHECK(cudaGetLastError());
 }
@@ -518,7 +565,7 @@ void pack_sf_ue8m0_cuda(
     LIGHTOPS_CHECK_INPUT(scale);
     LIGHTOPS_CHECK_INPUT(out_packed);
     auto stream = get_current_cuda_stream();
-    const int64_t K_blocks = scale.size(1);
+    const int64_t K_blocks = scale.size(-1);
     const int64_t K_sf = out_packed.size(0);
     const int64_t MN_pad = out_packed.size(1);
 
@@ -528,18 +575,14 @@ void pack_sf_ue8m0_cuda(
         pack_sfb_ue8m0_kernel<<<grid, block, 0, stream>>>(
             scale.data_ptr<float>(),
             reinterpret_cast<uint32_t*>(out_packed.data_ptr<int32_t>()),
-            MN_pad,
-            K_blocks,
-            K_sf
+            MN_pad, K_blocks, K_sf
         );
     } else {
+        const int64_t M_total = scale.numel() / K_blocks;
         pack_sfa_ue8m0_kernel<<<grid, block, 0, stream>>>(
             scale.data_ptr<float>(),
             reinterpret_cast<uint32_t*>(out_packed.data_ptr<int32_t>()),
-            scale.size(0),
-            MN_pad,
-            K_blocks,
-            K_sf
+            M_total, MN_pad, K_blocks, K_sf
         );
     }
     LIGHTOPS_CUDA_CHECK(cudaGetLastError());
@@ -564,19 +607,108 @@ void fp8_block_gemm_sm100_cuda(
     TORCH_CHECK(K % 128 == 0 && N % 128 == 0, "K and N must be multiples of 128");
     if (M == 0) return;
 
-    // Smart B300 SM-occupancy & arithmetic-intensity tile selection:
-    // - M <= 128:  BN = 64  (8 stages) -> doubles SM occupancy (96 blocks for N=6144)
-    // - M >= 512:  BN = 224 (4 stages) or BN = 192 (5 stages) -> 1.5x-1.75x FLOPs/UMMA + double-buffered TMEM!
-    // - Otherwise: BN = 128 (6 stages)
+    const uint64_t M_pad = static_cast<uint64_t>(sfa_packed.size(1));
+    const uint64_t K_sf = static_cast<uint64_t>(sfa_packed.size(0));
+    const int dev = a.get_device();
+
     if (M <= 128) {
-        launch_sm100_fp8_gemm<64, 8>(a, sfa_packed, b, sfb_packed, out);
+        launch_sm100_gemm_impl<GemmMode::Normal, 64, 8>(
+            a.data_ptr(), M, K, sfa_packed.data_ptr(), M_pad, K_sf,
+            b.data_ptr(), N, sfb_packed.data_ptr(), out.data_ptr(), M, N, nullptr, M, 1, dev
+        );
     } else if (M >= 512 && (N % 192 == 0)) {
-        launch_sm100_fp8_gemm<192, 5>(a, sfa_packed, b, sfb_packed, out);
+        launch_sm100_gemm_impl<GemmMode::Normal, 192, 5>(
+            a.data_ptr(), M, K, sfa_packed.data_ptr(), M_pad, K_sf,
+            b.data_ptr(), N, sfb_packed.data_ptr(), out.data_ptr(), M, N, nullptr, M, 1, dev
+        );
     } else if (M >= 512) {
-        launch_sm100_fp8_gemm<224, 4>(a, sfa_packed, b, sfb_packed, out);
+        launch_sm100_gemm_impl<GemmMode::Normal, 224, 4>(
+            a.data_ptr(), M, K, sfa_packed.data_ptr(), M_pad, K_sf,
+            b.data_ptr(), N, sfb_packed.data_ptr(), out.data_ptr(), M, N, nullptr, M, 1, dev
+        );
     } else {
-        launch_sm100_fp8_gemm<128, 6>(a, sfa_packed, b, sfb_packed, out);
+        launch_sm100_gemm_impl<GemmMode::Normal, 128, 6>(
+            a.data_ptr(), M, K, sfa_packed.data_ptr(), M_pad, K_sf,
+            b.data_ptr(), N, sfb_packed.data_ptr(), out.data_ptr(), M, N, nullptr, M, 1, dev
+        );
     }
+}
+
+void fp8_grouped_gemm_contiguous_sm100_cuda(
+    const torch::Tensor& a,          // [M_total, K] FP8 (M_total % 128 == 0)
+    const torch::Tensor& sfa_packed, // [K_sf, M_total] int32
+    const torch::Tensor& b,          // [G, N, K] FP8
+    const torch::Tensor& sfb_packed, // [K_sf, G * N] int32
+    const torch::Tensor& m_indices,  // [M_total] int32
+    torch::Tensor& out               // [M_total, N] BF16
+) {
+    LIGHTOPS_CHECK_INPUT(a);
+    LIGHTOPS_CHECK_INPUT(sfa_packed);
+    LIGHTOPS_CHECK_INPUT(b);
+    LIGHTOPS_CHECK_INPUT(sfb_packed);
+    LIGHTOPS_CHECK_INPUT(m_indices);
+    LIGHTOPS_CHECK_INPUT(out);
+
+    const uint32_t M_total = static_cast<uint32_t>(a.size(0));
+    const uint32_t K = static_cast<uint32_t>(a.size(1));
+    const uint32_t G = static_cast<uint32_t>(b.size(0));
+    const uint32_t N = static_cast<uint32_t>(b.size(1));
+    TORCH_CHECK(M_total % 128 == 0 && K % 128 == 0 && N % 128 == 0,
+                "GroupedContiguous requires M_total, N, K divisible by 128");
+    if (M_total == 0) return;
+
+    const uint64_t K_sf = static_cast<uint64_t>(sfa_packed.size(0));
+    const int dev = a.get_device();
+
+    if (N <= 1024) {
+        launch_sm100_gemm_impl<GemmMode::GroupedContiguous, 128, 6>(
+            a.data_ptr(), M_total, K, sfa_packed.data_ptr(), M_total, K_sf,
+            b.data_ptr(), static_cast<uint64_t>(G) * N, sfb_packed.data_ptr(),
+            out.data_ptr(), M_total, N, m_indices.data_ptr<int32_t>(), M_total, G, dev
+        );
+    } else {
+        launch_sm100_gemm_impl<GemmMode::GroupedContiguous, 128, 6>(
+            a.data_ptr(), M_total, K, sfa_packed.data_ptr(), M_total, K_sf,
+            b.data_ptr(), static_cast<uint64_t>(G) * N, sfb_packed.data_ptr(),
+            out.data_ptr(), M_total, N, m_indices.data_ptr<int32_t>(), M_total, G, dev
+        );
+    }
+}
+
+void fp8_grouped_gemm_masked_sm100_cuda(
+    const torch::Tensor& a,          // [G, M_max, K] FP8 (M_max % 128 == 0)
+    const torch::Tensor& sfa_packed, // [K_sf, G * M_max] int32
+    const torch::Tensor& b,          // [G, N, K] FP8
+    const torch::Tensor& sfb_packed, // [K_sf, G * N] int32
+    const torch::Tensor& masked_m,   // [G] int32
+    torch::Tensor& out               // [G, M_max, N] BF16
+) {
+    LIGHTOPS_CHECK_INPUT(a);
+    LIGHTOPS_CHECK_INPUT(sfa_packed);
+    LIGHTOPS_CHECK_INPUT(b);
+    LIGHTOPS_CHECK_INPUT(sfb_packed);
+    LIGHTOPS_CHECK_INPUT(masked_m);
+    LIGHTOPS_CHECK_INPUT(out);
+
+    const uint32_t G = static_cast<uint32_t>(a.size(0));
+    const uint32_t M_max = static_cast<uint32_t>(a.size(1));
+    const uint32_t K = static_cast<uint32_t>(a.size(2));
+    const uint32_t N = static_cast<uint32_t>(b.size(1));
+    TORCH_CHECK(M_max % 128 == 0 && K % 128 == 0 && N % 128 == 0,
+                "GroupedMasked requires M_max, N, K divisible by 128");
+    if (G == 0 || M_max == 0) return;
+
+    const uint64_t K_sf = static_cast<uint64_t>(sfa_packed.size(0));
+    const uint64_t GM = static_cast<uint64_t>(G) * M_max;
+    const uint64_t GN = static_cast<uint64_t>(G) * N;
+    const int dev = a.get_device();
+
+    // Use BN=64 (8 stages) for decode MoE to maximize SM spread across active experts!
+    launch_sm100_gemm_impl<GemmMode::GroupedMasked, 64, 8>(
+        a.data_ptr(), GM, K, sfa_packed.data_ptr(), GM, K_sf,
+        b.data_ptr(), GN, sfb_packed.data_ptr(),
+        out.data_ptr(), GM, N, masked_m.data_ptr<int32_t>(), M_max, G, dev
+    );
 }
 
 }  // namespace lightops

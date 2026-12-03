@@ -173,3 +173,26 @@ def test_fp8_block_gemm_reference() -> None:
     y_ideal = (a_f.float() @ b_f.float().t()).to(torch.bfloat16)
     cos = torch.nn.functional.cosine_similarity(y.float().flatten(), y_ideal.float().flatten(), dim=0).item()
     assert cos > 0.998
+
+
+def test_fp8_grouped_gemm_contiguous_and_masked_reference() -> None:
+    torch.manual_seed(1)
+    g, n, k = 4, 128, 128
+    b = torch.randn(g, n, k, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    b_s = torch.ones(g, n // 128, k // 128, dtype=torch.float32) * 0.05
+
+    # Contiguous: 2 blocks of 128 rows -> expert 1 and expert 3
+    m_total = 256
+    a_c = torch.randn(m_total, k, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    a_sc = torch.ones(m_total, k // 128, dtype=torch.float32) * 0.05
+    m_indices = torch.cat([torch.full((128,), 1, dtype=torch.int32), torch.full((128,), 3, dtype=torch.int32)])
+    y_c = lightops.ops.fp8_grouped_gemm_contiguous(a_c, a_sc, b, b_s, m_indices, backend="reference")
+    assert y_c.shape == (m_total, n) and y_c.dtype == torch.bfloat16
+
+    # Masked: 4 experts, only expert 0 (2 rows) and expert 2 (3 rows) active
+    a_m = torch.randn(g, 16, k, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    a_sm = torch.ones(g, 16, k // 128, dtype=torch.float32) * 0.05
+    masked_m = torch.tensor([2, 0, 3, 0], dtype=torch.int32)
+    y_m = lightops.ops.fp8_grouped_gemm_masked(a_m, a_sm, b, b_s, masked_m, backend="reference")
+    assert y_m.shape == (g, 16, n) and y_m.dtype == torch.bfloat16
+    assert (y_m[1] == 0).all() and (y_m[3] == 0).all()

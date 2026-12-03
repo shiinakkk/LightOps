@@ -56,3 +56,57 @@ def fp8_block_gemm(
         num_tokens=a.shape[0],
         backend=backend,
     )
+
+
+def fp8_grouped_gemm_contiguous(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    b: torch.Tensor,
+    b_scale: torch.Tensor,
+    m_indices: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    phase: str = "prefill",
+    backend: str | None = None,
+) -> torch.Tensor:
+    """MoE Prefill Contiguous Grouped FP8 E4M3 Block-Scaled GEMM."""
+    return dispatch(
+        "fp8_grouped_gemm_contiguous",
+        a,
+        a_scale,
+        b,
+        b_scale,
+        m_indices,
+        out=out,
+        phase=phase,
+        dtype="fp8_e4m3",
+        num_tokens=a.shape[0],
+        backend=backend,
+    )
+
+
+def fp8_grouped_gemm_masked(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    b: torch.Tensor,
+    b_scale: torch.Tensor,
+    masked_m: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> torch.Tensor:
+    """MoE Decode Masked Grouped FP8 E4M3 Block-Scaled GEMM (CUDA Graph safe)."""
+    return dispatch(
+        "fp8_grouped_gemm_masked",
+        a,
+        a_scale,
+        b,
+        b_scale,
+        masked_m,
+        out=out,
+        phase=phase,
+        dtype="fp8_e4m3",
+        num_tokens=a.shape[0] * a.shape[1],
+        backend=backend,
+    )
