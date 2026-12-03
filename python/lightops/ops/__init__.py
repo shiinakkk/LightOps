@@ -15,6 +15,7 @@ from lightops.ops.gemm import (
     fp8_grouped_gemm_masked,
 )
 from lightops.ops.isa import OpISASpec, find_fused_op, get_isa, list_isa, register_isa
+from lightops.ops.kda import causal_conv1d_update, kda_chunk_prefill, kda_recurrent_decode
 from lightops.ops.norm_residual import (
     mhc4_post_expand,
     mhc4_pre_norm_fp8_quant,
@@ -27,6 +28,7 @@ __all__ = [
     "FusionRule",
     "OpISASpec",
     "bf16_gemm",
+    "causal_conv1d_update",
     "embedding",
     "find_fused_op",
     "fp8_block_gemm",
@@ -34,6 +36,8 @@ __all__ = [
     "fp8_grouped_gemm_masked",
     "get_fusion_rule",
     "get_isa",
+    "kda_chunk_prefill",
+    "kda_recurrent_decode",
     "list_fusion_rules",
     "list_isa",
     "mhc4_post_expand",

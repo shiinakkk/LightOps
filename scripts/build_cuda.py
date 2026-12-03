@@ -25,6 +25,9 @@ MODULE_SOURCES: dict[str, list[str]] = {
         "csrc/kernels/gemm/fp8_block_gemm_decode.cu",
         "csrc/kernels/gemm/fp8_block_gemm_sm100.cu",
     ],
+    "kda": [
+        "csrc/kernels/kda/kda_decode.cu",
+    ],
 }
 
 

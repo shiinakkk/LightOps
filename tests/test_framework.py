@@ -196,3 +196,37 @@ def test_fp8_grouped_gemm_contiguous_and_masked_reference() -> None:
     y_m = lightops.ops.fp8_grouped_gemm_masked(a_m, a_sm, b, b_s, masked_m, backend="reference")
     assert y_m.shape == (g, 16, n) and y_m.dtype == torch.bfloat16
     assert (y_m[1] == 0).all() and (y_m[3] == 0).all()
+
+
+def test_kda_decode_conv1d_and_prefill_reference() -> None:
+    torch.manual_seed(2)
+    b, h, d = 2, 4, 16
+    # 1. causal_conv1d_update
+    x = torch.randn(b, h * d, dtype=torch.bfloat16)
+    conv_st = torch.randn(4, h * d, 4, dtype=torch.bfloat16)
+    conv_w = torch.randn(h * d, 1, 4, dtype=torch.bfloat16)
+    idx = torch.tensor([0, 2], dtype=torch.int32)
+    y_conv = lightops.ops.causal_conv1d_update(x, conv_st, conv_w, idx, backend="reference")
+    assert y_conv.shape == (b, h * d) and y_conv.dtype == torch.bfloat16
+
+    # 2. kda_recurrent_decode & kda_chunk_prefill equivalence
+    t_len = 8
+    q = torch.randn(t_len, h, d, dtype=torch.bfloat16)
+    k = torch.randn(t_len, h, d, dtype=torch.bfloat16)
+    v = torch.randn(t_len, h, d, dtype=torch.bfloat16)
+    a = torch.randn(t_len, h, d, dtype=torch.bfloat16)
+    bg = torch.randn(t_len, h, dtype=torch.bfloat16)
+    A_log = torch.randn(h, dtype=torch.float32) * 0.1
+    dt_bias = torch.randn(h * d, dtype=torch.float32) * 0.1
+    st_prefill = torch.zeros(2, h, d, d, dtype=torch.float32)
+    st_step = torch.zeros(2, h, d, d, dtype=torch.float32)
+
+    y_pre = lightops.ops.kda_chunk_prefill(q, k, v, a, bg, A_log, dt_bias, st_prefill, 0, safe_gate=True, backend="reference")
+    idx0 = torch.tensor([0], dtype=torch.int32)
+    ys = [
+        lightops.ops.kda_recurrent_decode(q[t : t + 1], k[t : t + 1], v[t : t + 1], a[t : t + 1], bg[t : t + 1], A_log, dt_bias, st_step, idx0, safe_gate=True, backend="reference")
+        for t in range(t_len)
+    ]
+    y_seq = torch.cat(ys, dim=0)
+    assert torch.allclose(y_pre.float(), y_seq.float(), atol=1e-5)
+    assert torch.allclose(st_prefill[0], st_step[0], atol=1e-5)

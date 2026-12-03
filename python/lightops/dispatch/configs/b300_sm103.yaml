@@ -11,12 +11,12 @@ ops:
     default: reference
 
   kda_chunk_prefill:
-    prefill: tilelang
-    fallback: triton
+    prefill: triton
+    fallback: reference
 
   kda_recurrent_decode:
-    decode: triton
-    fallback: cuda
+    decode: cuda
+    fallback: reference
 
   kda_replayssm_verify:
     verify: cuda

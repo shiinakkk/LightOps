@@ -75,6 +75,35 @@ void fp8_grouped_gemm_masked_sm100_cuda(
 );
 #endif
 
+#ifdef LIGHTOPS_HAS_kda
+void kda_recurrent_decode_cuda(
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const torch::Tensor& a,
+    const torch::Tensor& b_gate,
+    const torch::Tensor& A_log,
+    const torch::Tensor& dt_bias,
+    torch::Tensor& ssm_state,
+    const torch::Tensor& cache_indices,
+    torch::Tensor& out,
+    double scale,
+    bool safe_gate,
+    double safe_gate_lower_bound,
+    double beta_scale,
+    bool use_qk_l2norm
+);
+void causal_conv1d_update_cuda(
+    const torch::Tensor& x,
+    torch::Tensor& conv_state,
+    const torch::Tensor& weight,
+    c10::optional<torch::Tensor> bias,
+    const torch::Tensor& cache_indices,
+    torch::Tensor& out,
+    bool apply_silu
+);
+#endif
+
 }  // namespace lightops
 
 TORCH_LIBRARY(_lightops_C, m) {
@@ -90,6 +119,10 @@ TORCH_LIBRARY(_lightops_C, m) {
     m.def("fp8_grouped_gemm_contiguous_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor m_indices, Tensor(a!) out) -> ()");
     m.def("fp8_grouped_gemm_masked_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor masked_m, Tensor(a!) out, int expected_m) -> ()");
 #endif
+#ifdef LIGHTOPS_HAS_kda
+    m.def("kda_recurrent_decode(Tensor q, Tensor k, Tensor v, Tensor a, Tensor b_gate, Tensor A_log, Tensor dt_bias, Tensor(a!) ssm_state, Tensor cache_indices, Tensor(b!) out, float scale, bool safe_gate, float safe_gate_lower_bound, float beta_scale, bool use_qk_l2norm) -> ()");
+    m.def("causal_conv1d_update(Tensor x, Tensor(a!) conv_state, Tensor weight, Tensor? bias, Tensor cache_indices, Tensor(b!) out, bool apply_silu) -> ()");
+#endif
 }
 
 TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
@@ -104,6 +137,10 @@ TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
     m.impl("fp8_block_gemm_sm100", &lightops::fp8_block_gemm_sm100_cuda);
     m.impl("fp8_grouped_gemm_contiguous_sm100", &lightops::fp8_grouped_gemm_contiguous_sm100_cuda);
     m.impl("fp8_grouped_gemm_masked_sm100", &lightops::fp8_grouped_gemm_masked_sm100_cuda);
+#endif
+#ifdef LIGHTOPS_HAS_kda
+    m.impl("kda_recurrent_decode", &lightops::kda_recurrent_decode_cuda);
+    m.impl("causal_conv1d_update", &lightops::causal_conv1d_update_cuda);
 #endif
 }
 
