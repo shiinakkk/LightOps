@@ -648,6 +648,276 @@ __global__ void mhc4_fused_norm_quant_kernel(
     }
 }
 
+// ============================================================================
+// 5. Cross-Layer Fused mHC4 Post (sublayer i) + Pre + Sinkhorn + RMSNorm + FP8 Quant (sublayer i+1)
+//    Eliminates 89/90 mhc4_post_kernel launches and avoids re-reading out_residual!
+//    - Grid: (MHC_FUSED_SPLIT_K=16, MHC_ROW_GROUPS=6, M) = 96 CTAs/token, 288 threads/CTA
+//    - Phase 1 (Warps 0..7 = 256t):
+//        Split along H_vec = H/8 into 16 splits (for H=4096: 32 uint4s/split).
+//        Warp r_w (0..3) handles row (row_base + r_w), Warps 4..7 mirror streams 2..3:
+//          row_off = wid & 3 (0..3), half_s = wid >> 2 (0: streams 0..1, 1: streams 2..3), lane = 0..31.
+//        Each thread computes out_residual[m, s, h_v] in registers, writes out_residual ONCE (row_grp==0 && row_off==0),
+//        and immediately dots against next_hc_fn[row_base + row_off, s * H_vec + h_v]!
+//    - Phase 2 (Last arriving CTA): identical async Warp-8 Sinkhorn + Warps 0..7 RMSNorm + FP8 quant!
+// ============================================================================
+__global__ void mhc4_post_pre_norm_quant_kernel(
+    const __nv_bfloat16* __restrict__ residual,       // [M, 4, H]
+    const __nv_bfloat16* __restrict__ branch_out,     // [M, H]
+    const float* __restrict__ prev_post_mix,          // [M, 4]
+    const float* __restrict__ prev_comb_mix,          // [M, 4, 4]
+    const __nv_bfloat16* __restrict__ hc_fn,          // [24, 4*H]
+    const float* __restrict__ hc_scale,               // [3]
+    const float* __restrict__ hc_base,                // [24]
+    const __nv_bfloat16* __restrict__ norm_w,         // [H]
+    float* __restrict__ scratch,                      // [>=16, M, 25]
+    __nv_bfloat16* __restrict__ out_residual,         // [M, 4, H]
+    __nv_bfloat16* __restrict__ y_bf16,               // [M, H]
+    float* __restrict__ post_mix,                     // [M, 4]
+    float* __restrict__ comb_mix,                     // [M, 4, 4]
+    __nv_fp8_e4m3* __restrict__ y_fp8,                // optional [M, H]
+    float* __restrict__ y_scale,                      // optional [M, H/128]
+    int64_t M,
+    int64_t H,
+    float rms_eps,
+    float hc_pre_eps,
+    float hc_sinkhorn_eps,
+    float post_mult,
+    int sinkhorn_iters,
+    float norm_eps
+) {
+    const int split = blockIdx.x;    // 0..15
+    const int row_grp = blockIdx.y;  // 0..5
+    const int64_t m = blockIdx.z;
+    const int tid = threadIdx.x;     // 0..287
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int row_base = row_grp * MHC_ROWS_PER_BLK;
+
+    const int64_t H_vec = H >> 3;
+    const int64_t K_vec = 4 * H_vec;
+    const int64_t hv_per_split = H_vec / MHC_FUSED_SPLIT_K;
+    const int64_t start_hv = split * hv_per_split;
+    const int64_t end_hv = (split == MHC_FUSED_SPLIT_K - 1) ? H_vec : (start_hv + hv_per_split);
+
+    __shared__ float s_red[8][2];  // [wid][0]=dot, [wid][1]=sq_acc
+    if (wid < 8) {
+        const int row_off = wid & 3;   // 0..3 -> hc_fn row (row_base + row_off)
+        const int half_s = wid >> 2;   // 0 -> streams {0,1}, 1 -> streams {2,3}
+        const int s_a = half_s * 2;
+        const int s_b = half_s * 2 + 1;
+
+        const float* pm = prev_post_mix + m * 4;
+        const float* cm = prev_comb_mix + m * 16;
+        const float pa = pm[s_a], pb = pm[s_b];
+        const float ca0 = cm[0 * 4 + s_a], ca1 = cm[1 * 4 + s_a], ca2 = cm[2 * 4 + s_a], ca3 = cm[3 * 4 + s_a];
+        const float cb0 = cm[0 * 4 + s_b], cb1 = cm[1 * 4 + s_b], cb2 = cm[2 * 4 + s_b], cb3 = cm[3 * 4 + s_b];
+
+        const uint4* b_ptr = reinterpret_cast<const uint4*>(branch_out + m * H);
+        const uint4* r_base = reinterpret_cast<const uint4*>(residual + m * (4 * H));
+        uint4* o_base = reinterpret_cast<uint4*>(out_residual + m * (4 * H));
+        const uint4* fn_row = reinterpret_cast<const uint4*>(hc_fn) + (row_base + row_off) * K_vec;
+
+        float dot_acc = 0.0f;
+        float sq_acc = 0.0f;
+        const bool do_write = (row_grp == 0 && row_off == 0);
+
+        for (int64_t hv = start_hv + lane; hv < end_hv; hv += 32) {
+            uint4 bv = __ldg(&b_ptr[hv]);
+            uint4 rv0 = __ldg(&r_base[0 * H_vec + hv]);
+            uint4 rv1 = __ldg(&r_base[1 * H_vec + hv]);
+            uint4 rv2 = __ldg(&r_base[2 * H_vec + hv]);
+            uint4 rv3 = __ldg(&r_base[3 * H_vec + hv]);
+            const __nv_bfloat16* b = reinterpret_cast<const __nv_bfloat16*>(&bv);
+            const __nv_bfloat16* r0 = reinterpret_cast<const __nv_bfloat16*>(&rv0);
+            const __nv_bfloat16* r1 = reinterpret_cast<const __nv_bfloat16*>(&rv1);
+            const __nv_bfloat16* r2 = reinterpret_cast<const __nv_bfloat16*>(&rv2);
+            const __nv_bfloat16* r3 = reinterpret_cast<const __nv_bfloat16*>(&rv3);
+
+            uint4 wva = __ldg(&fn_row[s_a * H_vec + hv]);
+            uint4 wvb = __ldg(&fn_row[s_b * H_vec + hv]);
+            const __nv_bfloat16* wa = reinterpret_cast<const __nv_bfloat16*>(&wva);
+            const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(&wvb);
+
+            uint4 ova, ovb;
+            __nv_bfloat16* oa = reinterpret_cast<__nv_bfloat16*>(&ova);
+            __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(&ovb);
+
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float bf = __bfloat162float(b[k]);
+                float f0 = __bfloat162float(r0[k]);
+                float f1 = __bfloat162float(r1[k]);
+                float f2 = __bfloat162float(r2[k]);
+                float f3 = __bfloat162float(r3[k]);
+
+                __nv_bfloat16 na_bf = __float2bfloat16(pa * bf + ca0 * f0 + ca1 * f1 + ca2 * f2 + ca3 * f3);
+                __nv_bfloat16 nb_bf = __float2bfloat16(pb * bf + cb0 * f0 + cb1 * f1 + cb2 * f2 + cb3 * f3);
+                oa[k] = na_bf;
+                ob[k] = nb_bf;
+
+                float na = __bfloat162float(na_bf);
+                float nb = __bfloat162float(nb_bf);
+                dot_acc = fmaf(na, __bfloat162float(wa[k]), dot_acc);
+                dot_acc = fmaf(nb, __bfloat162float(wb[k]), dot_acc);
+                if (do_write) {
+                    sq_acc = fmaf(na, na, sq_acc);
+                    sq_acc = fmaf(nb, nb, sq_acc);
+                }
+            }
+            if (do_write) {
+                o_base[s_a * H_vec + hv] = ova;
+                o_base[s_b * H_vec + hv] = ovb;
+            }
+        }
+
+        dot_acc = warp_reduce_sum(dot_acc);
+        if (do_write) sq_acc = warp_reduce_sum(sq_acc);
+        if (lane == 0) {
+            s_red[wid][0] = dot_acc;
+            s_red[wid][1] = sq_acc;
+        }
+    }
+    __syncthreads();
+
+    float* out_base = scratch + (split * M + m) * 25;
+    if (tid < 4) {
+        out_base[row_base + tid] = s_red[tid][0] + s_red[tid + 4][0];
+    } else if (tid == 4 && row_grp == 0) {
+        out_base[24] = s_red[0][1] + s_red[4][1];
+    }
+    __syncthreads();
+
+    __shared__ bool s_is_last;
+    if (tid == 0) {
+        __threadfence();
+        uint32_t prev = atomicAdd(&g_mhc4_arrive_cnt[m], 1u);
+        s_is_last = (prev == static_cast<uint32_t>(MHC_FUSED_SPLIT_K * MHC_ROW_GROUPS - 1));
+        if (s_is_last) {
+            g_mhc4_arrive_cnt[m] = 0u;
+        }
+    }
+    __syncthreads();
+    if (!s_is_last) return;
+
+    // ---- Phase 2: Last arriving CTA runs async Warp-8 Sinkhorn + Warps 0..7 RMSNorm + FP8 quant ----
+    __shared__ float s_mixes[MHC_MIX_DIM];
+    __shared__ float s_pre[MHC_STREAMS];
+    __shared__ float s_rms_inv;
+    __shared__ float s_norm_inv;
+
+    if (tid < 25) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < MHC_FUSED_SPLIT_K; ++s) {
+            acc += scratch[(s * M + m) * 25 + tid];
+        }
+        if (tid == 24) {
+            s_rms_inv = rsqrtf(acc / static_cast<float>(MHC_STREAMS * H) + rms_eps);
+        } else {
+            s_mixes[tid] = acc;
+        }
+    }
+    __syncthreads();
+
+    if (tid < 4) {
+        const float rms_inv = s_rms_inv;
+        s_pre[tid] = sigmoid_f32(s_mixes[tid] * rms_inv * hc_scale[0] + hc_base[tid]) + hc_pre_eps;
+        post_mix[m * 4 + tid] = sigmoid_f32(s_mixes[tid + 4] * rms_inv * hc_scale[1] + hc_base[tid + 4]) * post_mult;
+    }
+    if (wid == 8) {
+        if (lane < 16) {
+            float raw_c = s_mixes[8 + lane] * s_rms_inv * hc_scale[2] + hc_base[8 + lane];
+            comb_mix[m * 16 + lane] = sinkhorn4x4_lane16(raw_c, sinkhorn_iters, hc_sinkhorn_eps);
+        }
+        return;
+    }
+    asm volatile("bar.sync 1, 256;");
+
+    const float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
+    const int hw_id = tid >> 4;
+    const int hw_lane = tid & 15;
+    const int64_t num_groups = H >> 7;
+    const uint4* r_new = reinterpret_cast<const uint4*>(out_residual + m * (4 * H));
+    const uint4* w_ptr = reinterpret_cast<const uint4*>(norm_w);
+    uint4* y_bf16_ptr = reinterpret_cast<uint4*>(y_bf16 + m * H);
+    __nv_fp8_e4m3* y_fp8_row = y_fp8 ? (y_fp8 + m * H) : nullptr;
+    float* y_sc_row = y_scale ? (y_scale + m * num_groups) : nullptr;
+
+    if (num_groups <= 32) {
+        float h_mix[2][8];
+        float sum_sq = 0.0f;
+        int c = 0;
+        for (int64_t grp = hw_id; grp < num_groups; grp += 16) {
+            const int64_t v_idx = grp * 16 + hw_lane;
+            uint4 rv0 = r_new[0 * H_vec + v_idx];
+            uint4 rv1 = r_new[1 * H_vec + v_idx];
+            uint4 rv2 = r_new[2 * H_vec + v_idx];
+            uint4 rv3 = r_new[3 * H_vec + v_idx];
+            const __nv_bfloat16* r0 = reinterpret_cast<const __nv_bfloat16*>(&rv0);
+            const __nv_bfloat16* r1 = reinterpret_cast<const __nv_bfloat16*>(&rv1);
+            const __nv_bfloat16* r2 = reinterpret_cast<const __nv_bfloat16*>(&rv2);
+            const __nv_bfloat16* r3 = reinterpret_cast<const __nv_bfloat16*>(&rv3);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float v = p0 * __bfloat162float(r0[k]) + p1 * __bfloat162float(r1[k])
+                        + p2 * __bfloat162float(r2[k]) + p3 * __bfloat162float(r3[k]);
+                h_mix[c][k] = v;
+                sum_sq = fmaf(v, v, sum_sq);
+            }
+            ++c;
+        }
+        float sum_w = warp_reduce_sum(sum_sq);
+        __shared__ float s_wsum[8];
+        if (lane == 0) s_wsum[wid] = sum_w;
+        asm volatile("bar.sync 1, 256;");
+        if (tid == 0) {
+            float total_sq = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) total_sq += s_wsum[w];
+            s_norm_inv = rsqrtf(total_sq / static_cast<float>(H) + norm_eps);
+        }
+        asm volatile("bar.sync 1, 256;");
+        const float norm_inv = s_norm_inv;
+
+        c = 0;
+        for (int64_t grp = hw_id; grp < num_groups; grp += 16) {
+            const int64_t v_idx = grp * 16 + hw_lane;
+            uint4 wu = w_ptr[v_idx];
+            const __nv_bfloat16* wp = reinterpret_cast<const __nv_bfloat16*>(&wu);
+            uint4 bu;
+            __nv_bfloat16* bp = reinterpret_cast<__nv_bfloat16*>(&bu);
+            float yf[8];
+            float local_amax = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                __nv_bfloat16 normed = __float2bfloat16(h_mix[c][k] * norm_inv);
+                __nv_bfloat16 y_bf = __hmul(normed, wp[k]);
+                bp[k] = y_bf;
+                float f = __bfloat162float(y_bf);
+                yf[k] = f;
+                local_amax = fmaxf(local_amax, fabsf(f));
+            }
+            y_bf16_ptr[v_idx] = bu;
+
+            if (y_fp8_row != nullptr) {
+                #pragma unroll
+                for (int offset = 8; offset > 0; offset >>= 1) {
+                    local_amax = fmaxf(local_amax, __shfl_xor_sync(0xffffffffu, local_amax, offset, 16));
+                }
+                float scale = compute_fp8_e4m3_scale(local_amax);
+                if (hw_lane == 0) y_sc_row[grp] = scale;
+                float inv_scale = 1.0f / scale;
+                uint2 fp8_pack;
+                __nv_fp8_e4m3* fp = reinterpret_cast<__nv_fp8_e4m3*>(&fp8_pack);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) fp[k] = float_to_fp8_e4m3_clamped(yf[k] * inv_scale);
+                reinterpret_cast<uint2*>(y_fp8_row)[v_idx] = fp8_pack;
+            }
+            ++c;
+        }
+    }
+}
+
 }  // namespace
 
 void mhc4_post_cuda(
@@ -793,6 +1063,96 @@ void mhc4_norm_fp8_quant_cuda(
         static_cast<float>(norm_eps)
     );
     LIGHTOPS_CUDA_CHECK(cudaGetLastError());
+}
+
+void mhc4_post_pre_norm_fp8_quant_cuda(
+    const torch::Tensor& residual,
+    const torch::Tensor& branch_out,
+    const torch::Tensor& prev_post_mix,
+    const torch::Tensor& prev_comb_mix,
+    const torch::Tensor& hc_fn,
+    const torch::Tensor& hc_scale,
+    const torch::Tensor& hc_base,
+    const torch::Tensor& norm_weight,
+    torch::Tensor& scratch,
+    torch::Tensor& out_residual,
+    torch::Tensor& y_bf16,
+    torch::Tensor& post_mix,
+    torch::Tensor& comb_mix,
+    c10::optional<torch::Tensor> y_fp8,
+    c10::optional<torch::Tensor> y_scale,
+    double rms_eps,
+    double hc_pre_eps,
+    double hc_sinkhorn_eps,
+    double post_mult,
+    int64_t sinkhorn_iters,
+    double norm_eps
+) {
+    const int64_t M = residual.size(0);
+    const int64_t H = residual.size(2);
+    if (M == 0) return;
+
+    if (M <= 8 && H <= 4096 && (H % 128 == 0)) {
+        LIGHTOPS_CHECK_INPUT(residual);
+        LIGHTOPS_CHECK_INPUT(branch_out);
+        LIGHTOPS_CHECK_INPUT(prev_post_mix);
+        LIGHTOPS_CHECK_INPUT(prev_comb_mix);
+        LIGHTOPS_CHECK_INPUT(hc_fn);
+        LIGHTOPS_CHECK_INPUT(hc_scale);
+        LIGHTOPS_CHECK_INPUT(hc_base);
+        LIGHTOPS_CHECK_INPUT(norm_weight);
+        LIGHTOPS_CHECK_INPUT(scratch);
+        LIGHTOPS_CHECK_INPUT(out_residual);
+        LIGHTOPS_CHECK_INPUT(y_bf16);
+        LIGHTOPS_CHECK_INPUT(post_mix);
+        LIGHTOPS_CHECK_INPUT(comb_mix);
+
+        __nv_fp8_e4m3* fp8_ptr = nullptr;
+        float* scale_ptr = nullptr;
+        if (y_fp8.has_value() && y_scale.has_value()) {
+            LIGHTOPS_CHECK_INPUT(*y_fp8);
+            LIGHTOPS_CHECK_INPUT(*y_scale);
+            fp8_ptr = reinterpret_cast<__nv_fp8_e4m3*>(y_fp8->data_ptr<at::Float8_e4m3fn>());
+            scale_ptr = y_scale->data_ptr<float>();
+        }
+
+        dim3 grid_f(MHC_FUSED_SPLIT_K, MHC_ROW_GROUPS, static_cast<unsigned int>(M));
+        mhc4_post_pre_norm_quant_kernel<<<grid_f, 288, 0, get_current_cuda_stream()>>>(
+            reinterpret_cast<const __nv_bfloat16*>(residual.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(branch_out.data_ptr<at::BFloat16>()),
+            prev_post_mix.data_ptr<float>(),
+            prev_comb_mix.data_ptr<float>(),
+            reinterpret_cast<const __nv_bfloat16*>(hc_fn.data_ptr<at::BFloat16>()),
+            hc_scale.data_ptr<float>(),
+            hc_base.data_ptr<float>(),
+            reinterpret_cast<const __nv_bfloat16*>(norm_weight.data_ptr<at::BFloat16>()),
+            scratch.data_ptr<float>(),
+            reinterpret_cast<__nv_bfloat16*>(out_residual.data_ptr<at::BFloat16>()),
+            reinterpret_cast<__nv_bfloat16*>(y_bf16.data_ptr<at::BFloat16>()),
+            post_mix.data_ptr<float>(),
+            comb_mix.data_ptr<float>(),
+            fp8_ptr,
+            scale_ptr,
+            M,
+            H,
+            static_cast<float>(rms_eps),
+            static_cast<float>(hc_pre_eps),
+            static_cast<float>(hc_sinkhorn_eps),
+            static_cast<float>(post_mult),
+            static_cast<int>(sinkhorn_iters),
+            static_cast<float>(norm_eps)
+        );
+        LIGHTOPS_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    // General fallback (prefill / large M): sequential post + pre
+    mhc4_post_cuda(residual, branch_out, prev_post_mix, prev_comb_mix, out_residual);
+    mhc4_norm_fp8_quant_cuda(
+        out_residual, hc_fn, hc_scale, hc_base, norm_weight, scratch,
+        y_bf16, post_mix, comb_mix, y_fp8, y_scale,
+        rms_eps, hc_pre_eps, hc_sinkhorn_eps, post_mult, sinkhorn_iters, norm_eps
+    );
 }
 
 }  // namespace lightops

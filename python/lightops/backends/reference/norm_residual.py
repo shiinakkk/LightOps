@@ -294,3 +294,62 @@ def mhc4_pre_norm_fp8_quant_ref(
         y_scale.copy_(sc)
         sc = y_scale
     return y_b, post, cm, q, sc
+
+
+@register_kernel(
+    op="mhc4_post_pre_norm_fp8_quant",
+    backend="reference",
+    arches=("any",),
+    dtypes=("any",),
+    phases=("prefill", "decode", "verify"),
+    priority=1,
+    graph_safe=True,
+    source="LightOps pure PyTorch golden reference",
+)
+def mhc4_post_pre_norm_fp8_quant_ref(
+    residual: torch.Tensor,
+    branch_out: torch.Tensor,
+    prev_post_mix: torch.Tensor,
+    prev_comb_mix: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    norm_weight: torch.Tensor,
+    *,
+    rms_eps: float = 1e-6,
+    hc_pre_eps: float = 1e-6,
+    hc_sinkhorn_eps: float = 1e-6,
+    post_mult: float = 2.0,
+    sinkhorn_iters: int = 20,
+    norm_eps: float = 1e-5,
+    quantize_fp8: bool = True,
+    workspace: object | None = None,
+    out_residual: torch.Tensor | None = None,
+    y_bf16: torch.Tensor | None = None,
+    post_mix: torch.Tensor | None = None,
+    comb_mix: torch.Tensor | None = None,
+    y_fp8: torch.Tensor | None = None,
+    y_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    res_new = mhc4_post_expand_ref(residual, branch_out, prev_post_mix, prev_comb_mix, out_residual=out_residual)
+    yb, pm, cm, yq, ys = mhc4_pre_norm_fp8_quant_ref(
+        res_new,
+        hc_fn,
+        hc_scale,
+        hc_base,
+        norm_weight,
+        rms_eps=rms_eps,
+        hc_pre_eps=hc_pre_eps,
+        hc_sinkhorn_eps=hc_sinkhorn_eps,
+        post_mult=post_mult,
+        sinkhorn_iters=sinkhorn_iters,
+        norm_eps=norm_eps,
+        quantize_fp8=quantize_fp8,
+        workspace=workspace,
+        y_bf16=y_bf16,
+        post_mix=post_mix,
+        comb_mix=comb_mix,
+        y_fp8=y_fp8,
+        y_scale=y_scale,
+    )
+    return res_new, yb, pm, cm, yq, ys

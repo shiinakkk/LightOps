@@ -80,6 +80,10 @@ ops:
     default: cuda
     fallback: reference
 
+  mhc4_post_pre_norm_fp8_quant:
+    default: cuda
+    fallback: reference
+
   rms_norm:
     default: cuda
     fallback: triton

@@ -45,6 +45,29 @@ void mhc4_norm_fp8_quant_cuda(
     int64_t sinkhorn_iters,
     double norm_eps
 );
+void mhc4_post_pre_norm_fp8_quant_cuda(
+    const torch::Tensor& residual,
+    const torch::Tensor& branch_out,
+    const torch::Tensor& prev_post_mix,
+    const torch::Tensor& prev_comb_mix,
+    const torch::Tensor& hc_fn,
+    const torch::Tensor& hc_scale,
+    const torch::Tensor& hc_base,
+    const torch::Tensor& norm_weight,
+    torch::Tensor& scratch,
+    torch::Tensor& out_residual,
+    torch::Tensor& y_bf16,
+    torch::Tensor& post_mix,
+    torch::Tensor& comb_mix,
+    c10::optional<torch::Tensor> y_fp8,
+    c10::optional<torch::Tensor> y_scale,
+    double rms_eps,
+    double hc_pre_eps,
+    double hc_sinkhorn_eps,
+    double post_mult,
+    int64_t sinkhorn_iters,
+    double norm_eps
+);
 void rms_norm_cuda(
     const torch::Tensor& x,
     const torch::Tensor& weight,
@@ -318,6 +341,7 @@ TORCH_LIBRARY(_lightops_C, m) {
     m.def("fp8_dynamic_quant(Tensor x, Tensor(a!) out_fp8, Tensor(b!) out_scale) -> ()");
     m.def("mhc4_post_expand(Tensor residual, Tensor branch_out, Tensor post_mix, Tensor comb_mix, Tensor(a!) out_residual) -> ()");
     m.def("mhc4_pre_norm_fp8_quant(Tensor residual, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, Tensor norm_weight, Tensor(a!) scratch, Tensor(b!) y_bf16, Tensor(c!) post_mix, Tensor(d!) comb_mix, Tensor? y_fp8, Tensor? y_scale, float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float post_mult, int sinkhorn_iters, float norm_eps) -> ()");
+    m.def("mhc4_post_pre_norm_fp8_quant(Tensor residual, Tensor branch_out, Tensor prev_post_mix, Tensor prev_comb_mix, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, Tensor norm_weight, Tensor(a!) scratch, Tensor(b!) out_residual, Tensor(c!) y_bf16, Tensor(d!) post_mix, Tensor(e!) comb_mix, Tensor? y_fp8, Tensor? y_scale, float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float post_mult, int sinkhorn_iters, float norm_eps) -> ()");
     m.def("rms_norm(Tensor x, Tensor weight, Tensor(a!) out, float eps) -> ()");
     m.def("fused_rms_norm_fp8_quant(Tensor x, Tensor weight, Tensor(a!)? out_bf16, Tensor(b!) out_fp8, Tensor(c!) out_scale, float eps) -> ()");
     m.def("rms_norm_gated(Tensor x, Tensor weight, Tensor gate, Tensor(a!) out, float eps) -> ()");
@@ -371,6 +395,7 @@ TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
     m.impl("fp8_dynamic_quant", &lightops::fp8_dynamic_quant_cuda);
     m.impl("mhc4_post_expand", &lightops::mhc4_post_cuda);
     m.impl("mhc4_pre_norm_fp8_quant", &lightops::mhc4_norm_fp8_quant_cuda);
+    m.impl("mhc4_post_pre_norm_fp8_quant", &lightops::mhc4_post_pre_norm_fp8_quant_cuda);
     m.impl("rms_norm", &lightops::rms_norm_cuda);
     m.impl("fused_rms_norm_fp8_quant", &lightops::fused_rms_norm_fp8_quant_cuda);
     m.impl("rms_norm_gated", &lightops::rms_norm_gated_cuda);

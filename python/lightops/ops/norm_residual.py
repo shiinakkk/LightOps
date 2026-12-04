@@ -45,6 +45,14 @@ register_isa(
     )
 )
 register_isa(
+    OpISASpec(
+        name="mhc4_post_pre_norm_fp8_quant",
+        domain="norm_residual",
+        supported_dtypes=("bf16",),
+        fuses_from=("mhc4_post_expand", "mhc4_pre_norm_fp8_quant"),
+    )
+)
+register_isa(
     OpISASpec(name="mhc4_pre", domain="norm_residual", supported_dtypes=("bf16",))
 )
 register_isa(
@@ -305,6 +313,65 @@ def mhc4_pre_norm_fp8_quant(
         norm_eps=norm_eps,
         quantize_fp8=quantize_fp8,
         workspace=workspace,
+        y_bf16=y_bf16,
+        post_mix=post_mix,
+        comb_mix=comb_mix,
+        y_fp8=y_fp8,
+        y_scale=y_scale,
+        phase=phase,
+        dtype=_DTYPE_TAG.get(residual.dtype, "any"),
+        num_tokens=residual.shape[0],
+        backend=backend,
+    )
+
+
+def mhc4_post_pre_norm_fp8_quant(
+    residual: torch.Tensor,
+    branch_out: torch.Tensor,
+    prev_post_mix: torch.Tensor,
+    prev_comb_mix: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    norm_weight: torch.Tensor,
+    *,
+    rms_eps: float = 1e-6,
+    hc_pre_eps: float = 1e-6,
+    hc_sinkhorn_eps: float = 1e-6,
+    post_mult: float = 2.0,
+    sinkhorn_iters: int = 20,
+    norm_eps: float = 1e-5,
+    quantize_fp8: bool = True,
+    workspace: object | None = None,
+    out_residual: torch.Tensor | None = None,
+    y_bf16: torch.Tensor | None = None,
+    post_mix: torch.Tensor | None = None,
+    comb_mix: torch.Tensor | None = None,
+    y_fp8: torch.Tensor | None = None,
+    y_scale: torch.Tensor | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Cross-layer fused mHC4 post-expand (sublayer i) + pre-norm-FP8-quant (sublayer i+1)."""
+    return dispatch(
+        "mhc4_post_pre_norm_fp8_quant",
+        residual,
+        branch_out,
+        prev_post_mix,
+        prev_comb_mix,
+        hc_fn,
+        hc_scale,
+        hc_base,
+        norm_weight,
+        rms_eps=rms_eps,
+        hc_pre_eps=hc_pre_eps,
+        hc_sinkhorn_eps=hc_sinkhorn_eps,
+        post_mult=post_mult,
+        sinkhorn_iters=sinkhorn_iters,
+        norm_eps=norm_eps,
+        quantize_fp8=quantize_fp8,
+        workspace=workspace,
+        out_residual=out_residual,
         y_bf16=y_bf16,
         post_mix=post_mix,
         comb_mix=comb_mix,
