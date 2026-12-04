@@ -8,12 +8,41 @@ namespace lightops {
 
 namespace {
 
-// Zero-memset-free MoE Masked Scatter:
-// Step 1: assign each (m, k) -> slot = atomicAdd(&masked_m[e], 1) (only masked_m[G] is zeroed!).
-// Step 2: vectorized uint4 copy of x_fp8[m] -> out_fp8[e, slot] and x_scale[m] -> out_scale[e, slot].
+// Zero-memset-free MoE Masked Scatter (100% Compute Engine — ZERO cudaMemsetAsync / Copy-Engine stalls!):
+// Fast path (total_pairs <= 256, covers decode bs<=32 with K=8):
+//   Single CTA (256 threads) zeros masked_m[0..G-1], __syncthreads(), then assigns slots via atomicAdd.
+// Large-batch fallback (total_pairs > 256):
+//   Pure compute-engine zero kernel + multi-CTA slot assignment (still zero Copy-Engine engine switch!).
+__global__ void moe_masked_zero_and_assign_1cta_kernel(
+    const int32_t* __restrict__ topk_ids,  // [M, K]
+    int32_t* __restrict__ masked_m,        // [G]
+    int32_t* __restrict__ slot_pos,        // [M, K]
+    int64_t total_pairs,
+    int64_t G
+) {
+    const int tid = threadIdx.x;
+    for (int64_t g = tid; g < G; g += blockDim.x) {
+        masked_m[g] = 0;
+    }
+    __syncthreads();
+    if (tid < total_pairs) {
+        const int32_t e = topk_ids[tid];
+        if (e >= 0 && e < G) {
+            slot_pos[tid] = atomicAdd(&masked_m[e], 1);
+        } else {
+            slot_pos[tid] = -1;
+        }
+    }
+}
+
+__global__ void moe_masked_zero_i32_kernel(int32_t* __restrict__ masked_m, int64_t G) {
+    const int64_t g = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (g < G) masked_m[g] = 0;
+}
+
 __global__ void moe_masked_assign_slots_kernel(
     const int32_t* __restrict__ topk_ids,  // [M, K]
-    int32_t* __restrict__ masked_m,        // [G] (zero-initialized before launch)
+    int32_t* __restrict__ masked_m,        // [G]
     int32_t* __restrict__ slot_pos,        // [M, K]
     int64_t total_pairs,
     int64_t G
@@ -138,17 +167,27 @@ void moe_masked_scatter_fp8_cuda(
     if (total_pairs == 0) return;
 
     auto stream = get_current_cuda_stream();
-    LIGHTOPS_CUDA_CHECK(cudaMemsetAsync(masked_m.data_ptr(), 0, static_cast<size_t>(G) * sizeof(int32_t), stream));
-
-    const int assign_blk = 128;
-    const int assign_grid = static_cast<int>((total_pairs + assign_blk - 1) / assign_blk);
-    moe_masked_assign_slots_kernel<<<assign_grid, assign_blk, 0, stream>>>(
-        topk_ids.data_ptr<int32_t>(),
-        masked_m.data_ptr<int32_t>(),
-        slot_pos.data_ptr<int32_t>(),
-        total_pairs,
-        G
-    );
+    if (total_pairs <= 256) {
+        moe_masked_zero_and_assign_1cta_kernel<<<1, 256, 0, stream>>>(
+            topk_ids.data_ptr<int32_t>(),
+            masked_m.data_ptr<int32_t>(),
+            slot_pos.data_ptr<int32_t>(),
+            total_pairs,
+            G
+        );
+    } else {
+        const int z_grid = static_cast<int>((G + 255) / 256);
+        moe_masked_zero_i32_kernel<<<z_grid, 256, 0, stream>>>(masked_m.data_ptr<int32_t>(), G);
+        const int assign_blk = 128;
+        const int assign_grid = static_cast<int>((total_pairs + assign_blk - 1) / assign_blk);
+        moe_masked_assign_slots_kernel<<<assign_grid, assign_blk, 0, stream>>>(
+            topk_ids.data_ptr<int32_t>(),
+            masked_m.data_ptr<int32_t>(),
+            slot_pos.data_ptr<int32_t>(),
+            total_pairs,
+            G
+        );
+    }
 
     moe_masked_scatter_fp8_kernel<<<static_cast<unsigned int>(total_pairs), 256, 0, stream>>>(
         reinterpret_cast<const __nv_fp8_e4m3*>(x_fp8.data_ptr<at::Float8_e4m3fn>()),
