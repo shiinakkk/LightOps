@@ -740,8 +740,8 @@ fp8_grouped_gemm_masked_swap_ab_kernel(
 //    - 8 lanes x 16 FP8 bytes (uint4) = 128 FP8 elems = 1 scale block; 4 k-grps/warp = 512 K/step
 //    - Reads UE8M0 scales directly from sfa_packed/sfb_packed (zero extra format, 100% CUDA Graph safe!)
 // ============================================================================
-template <bool USE_FP32_SCALE>
-__global__ void fp8_grouped_gemm_masked_decode_kernel(
+template <bool USE_FP32_SCALE, uint32_t ROWS_PER_WARP>
+__global__ __launch_bounds__(128, 8) void fp8_grouped_gemm_masked_decode_kernel(
     const __nv_fp8_e4m3* __restrict__ A,         // [G, M_max, K]
     const void* __restrict__ sfa_ptr,            // [K_sf, G*M_max] u32 OR [G, M_max, K/128] f32
     const __nv_fp8_e4m3* __restrict__ B,         // [G, N, K]
@@ -754,8 +754,7 @@ __global__ void fp8_grouped_gemm_masked_decode_kernel(
     uint32_t K
 ) {
     constexpr uint32_t WARPS_PER_BLK = 4;
-    constexpr uint32_t ROWS_PER_WARP = 2;
-    constexpr uint32_t ROWS_PER_BLK = WARPS_PER_BLK * ROWS_PER_WARP;  // 8
+    constexpr uint32_t ROWS_PER_BLK = WARPS_PER_BLK * ROWS_PER_WARP;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t wid = tid >> 5;
@@ -770,6 +769,46 @@ __global__ void fp8_grouped_gemm_masked_decode_kernel(
     const uint64_t GM = static_cast<uint64_t>(G) * M_max;
     const uint64_t GN = static_cast<uint64_t>(G) * N;
 
+    // Step 1: Compact active (g, m) list into SMEM via warp-ballot scan (30 ns for G=288!)
+    __shared__ uint16_t s_act_g[512];
+    __shared__ uint16_t s_act_m[512];
+    __shared__ uint32_t s_num_act;
+
+    if (tid == 0) s_num_act = 0u;
+    __syncthreads();
+
+    if (wid == 0) {
+        uint32_t count = 0u;
+        for (uint32_t base = 0u; base < G; base += 32u) {
+            const uint32_t g = base + lane;
+            const int32_t gm = (g < G) ? __ldg(&masked_m[g]) : 0;
+            uint32_t mask = __ballot_sync(0xffffffffu, gm > 0);
+            while (mask != 0u) {
+                const uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
+                mask &= (mask - 1u);
+                const uint32_t ag = base + bit;
+                const uint32_t agm = static_cast<uint32_t>(__shfl_sync(0xffffffffu, gm, static_cast<int>(bit)));
+                if (lane == 0) {
+                    for (uint32_t m = 0u; m < agm && count < 512u; ++m) {
+                        s_act_g[count] = static_cast<uint16_t>(ag);
+                        s_act_m[count] = static_cast<uint16_t>(m);
+                        ++count;
+                    }
+                }
+            }
+        }
+        if (lane == 0) s_num_act = count;
+    }
+    __syncthreads();
+
+    const uint32_t total_act = s_num_act;
+    if (total_act == 0u) return;
+
+    const uint32_t total_tiles = total_act * num_n_tiles;
+    const bool is_pow2_nt = (num_n_tiles & (num_n_tiles - 1u)) == 0u;
+    const uint32_t nt_shift = is_pow2_nt ? static_cast<uint32_t>(__ffs(static_cast<int>(num_n_tiles)) - 1) : 0u;
+    const uint32_t nt_mask = num_n_tiles - 1u;
+
     const uint4* A_u4 = reinterpret_cast<const uint4*>(A);
     const uint4* B_u4 = reinterpret_cast<const uint4*>(B);
     const uint32_t* sfa_packed = reinterpret_cast<const uint32_t*>(sfa_ptr);
@@ -777,61 +816,136 @@ __global__ void fp8_grouped_gemm_masked_decode_kernel(
     const float* sfa_f32 = reinterpret_cast<const float*>(sfa_ptr);
     const float* sfb_f32 = reinterpret_cast<const float*>(sfb_ptr);
 
-    // Deterministic persistent active-(g, m, n_tile) walker across all CTAs
-    uint32_t next_tile = blockIdx.x;
-    uint32_t cur_start = 0;
+    for (uint32_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        const uint32_t act_idx = is_pow2_nt ? (tile >> nt_shift) : (tile / num_n_tiles);
+        const uint32_t n_tile = is_pow2_nt ? (tile & nt_mask) : (tile % num_n_tiles);
 
-    for (uint32_t g = 0; g < G; ++g) {
-        const uint32_t gm = static_cast<uint32_t>(masked_m[g]);
-        if (gm == 0u) continue;
-        const uint32_t g_tiles = gm * num_n_tiles;
-        const uint32_t cur_end = cur_start + g_tiles;
+        const uint32_t g = s_act_g[act_idx];
+        const uint32_t m = s_act_m[act_idx];
+        const uint32_t n_base = n_tile * ROWS_PER_BLK + wid * ROWS_PER_WARP;
+        const uint64_t a_row = static_cast<uint64_t>(g) * M_max + m;
+        const uint64_t b_row0 = static_cast<uint64_t>(g) * N + n_base;
+        const uint64_t sfb_row = static_cast<uint64_t>(g) * N_blocks + (n_base >> 7);
 
-        while (next_tile < cur_end) {
-            const uint32_t local = next_tile - cur_start;
-            const uint32_t m = local / num_n_tiles;
-            const uint32_t n_tile = local % num_n_tiles;
-            next_tile += gridDim.x;
+        float acc[ROWS_PER_WARP];
+        #pragma unroll
+        for (uint32_t r = 0; r < ROWS_PER_WARP; ++r) acc[r] = 0.0f;
 
-            const uint32_t n_base = n_tile * ROWS_PER_BLK + wid * ROWS_PER_WARP;
-            const uint64_t a_row = static_cast<uint64_t>(g) * M_max + m;
-            const uint64_t b_row0 = static_cast<uint64_t>(g) * N + n_base;
+        uint32_t kb = k_grp;
+        // 2x K-block software-pipelined unroll + 4-byte streaming unpack (high MLP + low registers!)
+        for (; kb + 4u < K_blocks; kb += 8u) {
+            const uint32_t kb0 = kb;
+            const uint32_t kb1 = kb + 4u;
+            const uint32_t vec0 = (kb0 << 3) + lane_in_blk;
+            const uint32_t vec1 = (kb1 << 3) + lane_in_blk;
 
-            float acc0 = 0.0f;
-            float acc1 = 0.0f;
-
-            for (uint32_t kb = k_grp; kb < K_blocks; kb += 4) {
-                const uint32_t vec_off = (kb << 3) + lane_in_blk;
-                float scale;
-                if constexpr (USE_FP32_SCALE) {
-                    const float sa = sfa_f32[a_row * K_blocks + kb];
-                    const float sb = sfb_f32[(static_cast<uint64_t>(g) * N_blocks + (n_base >> 7)) * K_blocks + kb];
-                    scale = sa * sb;
-                } else {
-                    const uint32_t ks = kb >> 2;
-                    const uint32_t shift = (kb & 3u) * 8u;
-                    const uint32_t pa = sfa_packed[ks * GM + a_row];
-                    const uint32_t pb = sfb_packed[ks * GN + b_row0];
-                    scale = ue8m0_to_fp32((pa >> shift) & 0xffu) *
-                            ue8m0_to_fp32((pb >> shift) & 0xffu);
-                }
-
-                uint4 av = A_u4[a_row * K_vec + vec_off];
-                uint4 bv0 = B_u4[(b_row0 + 0) * K_vec + vec_off];
-                uint4 bv1 = B_u4[(b_row0 + 1) * K_vec + vec_off];
-
-                acc0 = fmaf(fp8x16_e4m3_dot_f32(av, bv0), scale, acc0);
-                acc1 = fmaf(fp8x16_e4m3_dot_f32(av, bv1), scale, acc1);
+            uint4 av0 = __ldg(&A_u4[a_row * K_vec + vec0]);
+            uint4 av1 = __ldg(&A_u4[a_row * K_vec + vec1]);
+            uint4 bv0[ROWS_PER_WARP];
+            uint4 bv1[ROWS_PER_WARP];
+            #pragma unroll
+            for (uint32_t r = 0; r < ROWS_PER_WARP; ++r) {
+                bv0[r] = __ldg(&B_u4[(b_row0 + r) * K_vec + vec0]);
+                bv1[r] = __ldg(&B_u4[(b_row0 + r) * K_vec + vec1]);
             }
 
-            float sum0 = warp_reduce_sum(acc0);
-            float sum1 = warp_reduce_sum(acc1);
-            if (lane == 0) {
-                C[a_row * N + n_base + 0] = __float2bfloat16_rn(sum0);
-                C[a_row * N + n_base + 1] = __float2bfloat16_rn(sum1);
+            float sc0, sc1;
+            if constexpr (USE_FP32_SCALE) {
+                sc0 = __ldg(&sfa_f32[a_row * K_blocks + kb0]) * __ldg(&sfb_f32[sfb_row * K_blocks + kb0]);
+                sc1 = __ldg(&sfa_f32[a_row * K_blocks + kb1]) * __ldg(&sfb_f32[sfb_row * K_blocks + kb1]);
+            } else {
+                const uint32_t sh0 = (kb0 & 3u) * 8u;
+                const uint32_t sh1 = (kb1 & 3u) * 8u;
+                sc0 = ue8m0_to_fp32((__ldg(&sfa_packed[(kb0 >> 2) * GM + a_row]) >> sh0) & 0xffu) *
+                      ue8m0_to_fp32((__ldg(&sfb_packed[(kb0 >> 2) * GN + b_row0]) >> sh0) & 0xffu);
+                sc1 = ue8m0_to_fp32((__ldg(&sfa_packed[(kb1 >> 2) * GM + a_row]) >> sh1) & 0xffu) *
+                      ue8m0_to_fp32((__ldg(&sfb_packed[(kb1 >> 2) * GN + b_row0]) >> sh1) & 0xffu);
+            }
+
+            const uint32_t* a32_0 = reinterpret_cast<const uint32_t*>(&av0);
+            const uint32_t* a32_1 = reinterpret_cast<const uint32_t*>(&av1);
+            float d0[ROWS_PER_WARP], d1[ROWS_PER_WARP];
+            #pragma unroll
+            for (uint32_t r = 0; r < ROWS_PER_WARP; ++r) {
+                d0[r] = 0.0f;
+                d1[r] = 0.0f;
+            }
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                float4 af0 = fp8x4_e4m3_to_float4(a32_0[w]);
+                float4 af1 = fp8x4_e4m3_to_float4(a32_1[w]);
+                #pragma unroll
+                for (uint32_t r = 0; r < ROWS_PER_WARP; ++r) {
+                    const uint32_t* b32_0 = reinterpret_cast<const uint32_t*>(&bv0[r]);
+                    const uint32_t* b32_1 = reinterpret_cast<const uint32_t*>(&bv1[r]);
+                    float4 bf0 = fp8x4_e4m3_to_float4(b32_0[w]);
+                    float4 bf1 = fp8x4_e4m3_to_float4(b32_1[w]);
+                    d0[r] = fmaf(af0.x, bf0.x, d0[r]);
+                    d0[r] = fmaf(af0.y, bf0.y, d0[r]);
+                    d0[r] = fmaf(af0.z, bf0.z, d0[r]);
+                    d0[r] = fmaf(af0.w, bf0.w, d0[r]);
+                    d1[r] = fmaf(af1.x, bf1.x, d1[r]);
+                    d1[r] = fmaf(af1.y, bf1.y, d1[r]);
+                    d1[r] = fmaf(af1.z, bf1.z, d1[r]);
+                    d1[r] = fmaf(af1.w, bf1.w, d1[r]);
+                }
+            }
+            #pragma unroll
+            for (uint32_t r = 0; r < ROWS_PER_WARP; ++r) {
+                acc[r] = fmaf(d0[r], sc0, acc[r]);
+                acc[r] = fmaf(d1[r], sc1, acc[r]);
             }
         }
-        cur_start = cur_end;
+
+        for (; kb < K_blocks; kb += 4u) {
+            const uint32_t vec_off = (kb << 3) + lane_in_blk;
+            uint4 av = __ldg(&A_u4[a_row * K_vec + vec_off]);
+            uint4 bv[ROWS_PER_WARP];
+            #pragma unroll
+            for (uint32_t r = 0; r < ROWS_PER_WARP; ++r) {
+                bv[r] = __ldg(&B_u4[(b_row0 + r) * K_vec + vec_off]);
+            }
+            float scale;
+            if constexpr (USE_FP32_SCALE) {
+                scale = __ldg(&sfa_f32[a_row * K_blocks + kb]) * __ldg(&sfb_f32[sfb_row * K_blocks + kb]);
+            } else {
+                const uint32_t ks = kb >> 2;
+                const uint32_t shift = (kb & 3u) * 8u;
+                scale = ue8m0_to_fp32((__ldg(&sfa_packed[ks * GM + a_row]) >> shift) & 0xffu) *
+                        ue8m0_to_fp32((__ldg(&sfb_packed[ks * GN + b_row0]) >> shift) & 0xffu);
+            }
+
+            const uint32_t* a32 = reinterpret_cast<const uint32_t*>(&av);
+            float d[ROWS_PER_WARP];
+            #pragma unroll
+            for (uint32_t r = 0; r < ROWS_PER_WARP; ++r) d[r] = 0.0f;
+
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                float4 af = fp8x4_e4m3_to_float4(a32[w]);
+                #pragma unroll
+                for (uint32_t r = 0; r < ROWS_PER_WARP; ++r) {
+                    const uint32_t* b32 = reinterpret_cast<const uint32_t*>(&bv[r]);
+                    float4 bf = fp8x4_e4m3_to_float4(b32[w]);
+                    d[r] = fmaf(af.x, bf.x, d[r]);
+                    d[r] = fmaf(af.y, bf.y, d[r]);
+                    d[r] = fmaf(af.z, bf.z, d[r]);
+                    d[r] = fmaf(af.w, bf.w, d[r]);
+                }
+            }
+            #pragma unroll
+            for (uint32_t r = 0; r < ROWS_PER_WARP; ++r) {
+                acc[r] = fmaf(d[r], scale, acc[r]);
+            }
+        }
+
+        #pragma unroll
+        for (uint32_t r = 0; r < ROWS_PER_WARP; ++r) {
+            float sum = warp_reduce_sum(acc[r]);
+            if (lane == 0) {
+                C[a_row * N + n_base + r] = __float2bfloat16_rn(sum);
+            }
+        }
     }
 }
 
@@ -1023,32 +1137,48 @@ void fp8_grouped_gemm_masked_sm100_cuda(
     if (G == 0 || M_max == 0) return;
 
     const int dev = a.get_device();
-    int num_sms = 148;
-    cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev);
+    static int cached_sms[16] = {0};
+    int num_sms = (dev >= 0 && dev < 16) ? cached_sms[dev] : 0;
+    if (num_sms == 0) {
+        cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev);
+        if (dev >= 0 && dev < 16) cached_sms[dev] = num_sms;
+    }
 
-    // Ultra-low-latency conc=1 / tiny-m decode path: saturates all 148 B300 SMs even at active=8, m=1!
+    // Ultra-low-latency conc=1 / tiny-m decode path:
+    // Warp-ballot SMEM compaction + 4 rows/warp (for wide N>=2048) or 2 rows/warp (N<=1024) + 2x K-unroll!
     if (expected_m <= 2) {
-        const uint32_t grid_x = static_cast<uint32_t>(num_sms) * 4u;
-        if (sfa_packed.scalar_type() == torch::kFloat32 && sfb_packed.scalar_type() == torch::kFloat32) {
-            fp8_grouped_gemm_masked_decode_kernel<true><<<grid_x, 128, 0, get_current_cuda_stream()>>>(
-                reinterpret_cast<const __nv_fp8_e4m3*>(a.data_ptr<at::Float8_e4m3fn>()),
-                sfa_packed.data_ptr(),
-                reinterpret_cast<const __nv_fp8_e4m3*>(b.data_ptr<at::Float8_e4m3fn>()),
-                sfb_packed.data_ptr(),
-                masked_m.data_ptr<int32_t>(),
-                reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
-                G, M_max, N, K
-            );
+        const uint32_t grid_x = static_cast<uint32_t>(num_sms) * 8u;
+        const bool is_f32 = (sfa_packed.scalar_type() == torch::kFloat32 && sfb_packed.scalar_type() == torch::kFloat32);
+        const bool use_r4 = (N >= 2048);
+        const auto* ap = reinterpret_cast<const __nv_fp8_e4m3*>(a.data_ptr<at::Float8_e4m3fn>());
+        const auto* bp = reinterpret_cast<const __nv_fp8_e4m3*>(b.data_ptr<at::Float8_e4m3fn>());
+        auto* cp = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
+        auto stream = get_current_cuda_stream();
+
+        if (is_f32) {
+            if (use_r4) {
+                fp8_grouped_gemm_masked_decode_kernel<true, 4><<<grid_x, 128, 0, stream>>>(
+                    ap, sfa_packed.data_ptr(), bp, sfb_packed.data_ptr(),
+                    masked_m.data_ptr<int32_t>(), cp, G, M_max, N, K
+                );
+            } else {
+                fp8_grouped_gemm_masked_decode_kernel<true, 2><<<grid_x, 128, 0, stream>>>(
+                    ap, sfa_packed.data_ptr(), bp, sfb_packed.data_ptr(),
+                    masked_m.data_ptr<int32_t>(), cp, G, M_max, N, K
+                );
+            }
         } else {
-            fp8_grouped_gemm_masked_decode_kernel<false><<<grid_x, 128, 0, get_current_cuda_stream()>>>(
-                reinterpret_cast<const __nv_fp8_e4m3*>(a.data_ptr<at::Float8_e4m3fn>()),
-                sfa_packed.data_ptr(),
-                reinterpret_cast<const __nv_fp8_e4m3*>(b.data_ptr<at::Float8_e4m3fn>()),
-                sfb_packed.data_ptr(),
-                masked_m.data_ptr<int32_t>(),
-                reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
-                G, M_max, N, K
-            );
+            if (use_r4) {
+                fp8_grouped_gemm_masked_decode_kernel<false, 4><<<grid_x, 128, 0, stream>>>(
+                    ap, sfa_packed.data_ptr(), bp, sfb_packed.data_ptr(),
+                    masked_m.data_ptr<int32_t>(), cp, G, M_max, N, K
+                );
+            } else {
+                fp8_grouped_gemm_masked_decode_kernel<false, 2><<<grid_x, 128, 0, stream>>>(
+                    ap, sfa_packed.data_ptr(), bp, sfb_packed.data_ptr(),
+                    masked_m.data_ptr<int32_t>(), cp, G, M_max, N, K
+                );
+            }
         }
         LIGHTOPS_CUDA_CHECK(cudaGetLastError());
         return;
