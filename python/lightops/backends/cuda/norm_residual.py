@@ -106,6 +106,102 @@ def rms_norm_cuda(
 
 
 @register_kernel(
+    op="fused_rms_norm_fp8_quant",
+    backend="cuda",
+    arches=("sm103", "sm100", "sm90"),
+    dtypes=("bf16",),
+    phases=("prefill", "decode", "verify"),
+    priority=95,
+    graph_safe=True,
+    source="LightOps native CUDA fused RMSNorm + 1x128 FP8 quant (csrc/kernels/norm_residual/rms_norm.cu)",
+)
+def fused_rms_norm_fp8_quant_cuda(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    *,
+    return_bf16: bool = True,
+    out_bf16: torch.Tensor | None = None,
+    out_fp8: torch.Tensor | None = None,
+    out_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    import lightops._lightops_C  # noqa: F401
+
+    x_c = x.contiguous()
+    w_c = weight.contiguous()
+    d = x_c.shape[-1]
+    y_bf = (
+        (out_bf16 if out_bf16 is not None else torch.empty_like(x_c))
+        if return_bf16
+        else None
+    )
+    q = out_fp8 if out_fp8 is not None else torch.empty(x_c.shape, dtype=torch.float8_e4m3fn, device=x_c.device)
+    s = out_scale if out_scale is not None else torch.empty((*x_c.shape[:-1], d // 128), dtype=torch.float32, device=x_c.device)
+    torch.ops._lightops_C.fused_rms_norm_fp8_quant(x_c, w_c, y_bf, q, s, float(eps))
+    return y_bf, q, s
+
+
+@register_kernel(
+    op="rms_norm_gated",
+    backend="cuda",
+    arches=("sm103", "sm100", "sm90"),
+    dtypes=("bf16",),
+    phases=("prefill", "decode", "verify"),
+    priority=95,
+    graph_safe=True,
+    source="LightOps native CUDA fused RMSNorm * sigmoid(gate) (csrc/kernels/norm_residual/rms_norm.cu)",
+)
+def rms_norm_gated_cuda(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    gate: torch.Tensor,
+    eps: float = 1e-6,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    import lightops._lightops_C  # noqa: F401
+
+    x_c = x.contiguous()
+    w_c = weight.contiguous()
+    g_c = gate.contiguous()
+    res = out if (out is not None and out.is_contiguous() and out.dtype == x_c.dtype) else torch.empty_like(x_c)
+    torch.ops._lightops_C.rms_norm_gated(x_c, w_c, g_c, res, float(eps))
+    if out is not None and res is not out:
+        out.copy_(res)
+        return out
+    return res
+
+
+@register_kernel(
+    op="layer_norm",
+    backend="cuda",
+    arches=("sm103", "sm100", "sm90"),
+    dtypes=("bf16",),
+    phases=("prefill", "decode", "verify"),
+    priority=95,
+    graph_safe=True,
+    source="LightOps native CUDA LayerNorm (csrc/kernels/norm_residual/rms_norm.cu)",
+)
+def layer_norm_cuda(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    eps: float = 1e-5,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    import lightops._lightops_C  # noqa: F401
+
+    x_c = x.contiguous()
+    w_c = weight.contiguous()
+    b_c = bias.contiguous() if bias is not None else None
+    res = out if (out is not None and out.is_contiguous() and out.dtype == x_c.dtype) else torch.empty_like(x_c)
+    torch.ops._lightops_C.layer_norm(x_c, w_c, b_c, res, float(eps))
+    if out is not None and res is not out:
+        out.copy_(res)
+        return out
+    return res
+
+
+@register_kernel(
     op="mhc4_post_expand",
     backend="cuda",
     arches=("sm103", "sm100", "sm90"),

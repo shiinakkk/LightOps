@@ -40,8 +40,9 @@ def bf16_gemm(
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
     *,
+    out: torch.Tensor | None = None,
     phase: str = "decode",
     backend: str | None = None,
 ) -> torch.Tensor:
     """Dense BF16/FP16 linear projection (e.g., KDA projections, kv_b_proj, lm_head)."""
-    return dispatch("bf16_gemm", x, weight, bias=bias, phase=phase, backend=backend)
+    return dispatch("bf16_gemm", x, weight, bias=bias, out=out, phase=phase, backend=backend)

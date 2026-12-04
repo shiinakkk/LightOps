@@ -51,6 +51,28 @@ void rms_norm_cuda(
     torch::Tensor& out,
     double eps
 );
+void fused_rms_norm_fp8_quant_cuda(
+    const torch::Tensor& x,
+    const torch::Tensor& weight,
+    c10::optional<torch::Tensor> out_bf16,
+    torch::Tensor& out_fp8,
+    torch::Tensor& out_scale,
+    double eps
+);
+void rms_norm_gated_cuda(
+    const torch::Tensor& x,
+    const torch::Tensor& weight,
+    const torch::Tensor& gate,
+    torch::Tensor& out,
+    double eps
+);
+void layer_norm_cuda(
+    const torch::Tensor& x,
+    const torch::Tensor& weight,
+    c10::optional<torch::Tensor> bias,
+    torch::Tensor& out,
+    double eps
+);
 #endif
 
 #ifdef LIGHTOPS_HAS_gemm
@@ -297,6 +319,9 @@ TORCH_LIBRARY(_lightops_C, m) {
     m.def("mhc4_post_expand(Tensor residual, Tensor branch_out, Tensor post_mix, Tensor comb_mix, Tensor(a!) out_residual) -> ()");
     m.def("mhc4_pre_norm_fp8_quant(Tensor residual, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, Tensor norm_weight, Tensor(a!) scratch, Tensor(b!) y_bf16, Tensor(c!) post_mix, Tensor(d!) comb_mix, Tensor? y_fp8, Tensor? y_scale, float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float post_mult, int sinkhorn_iters, float norm_eps) -> ()");
     m.def("rms_norm(Tensor x, Tensor weight, Tensor(a!) out, float eps) -> ()");
+    m.def("fused_rms_norm_fp8_quant(Tensor x, Tensor weight, Tensor(a!)? out_bf16, Tensor(b!) out_fp8, Tensor(c!) out_scale, float eps) -> ()");
+    m.def("rms_norm_gated(Tensor x, Tensor weight, Tensor gate, Tensor(a!) out, float eps) -> ()");
+    m.def("layer_norm(Tensor x, Tensor weight, Tensor? bias, Tensor(a!) out, float eps) -> ()");
 #endif
 #ifdef LIGHTOPS_HAS_gemm
     m.def("fp8_block_gemm_decode(Tensor a, Tensor a_scale, Tensor b, Tensor b_scale, Tensor(a!) out) -> ()");
@@ -347,6 +372,9 @@ TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
     m.impl("mhc4_post_expand", &lightops::mhc4_post_cuda);
     m.impl("mhc4_pre_norm_fp8_quant", &lightops::mhc4_norm_fp8_quant_cuda);
     m.impl("rms_norm", &lightops::rms_norm_cuda);
+    m.impl("fused_rms_norm_fp8_quant", &lightops::fused_rms_norm_fp8_quant_cuda);
+    m.impl("rms_norm_gated", &lightops::rms_norm_gated_cuda);
+    m.impl("layer_norm", &lightops::layer_norm_cuda);
 #endif
 #ifdef LIGHTOPS_HAS_gemm
     m.impl("fp8_block_gemm_decode", &lightops::fp8_block_gemm_decode_cuda);

@@ -35,7 +35,8 @@ def tp_allreduce_cuda(
         and hasattr(torch.ops.symm_mem, "one_shot_all_reduce")
     ):
         flat = symm_buf.view(-1)[: tensor.numel()]
-        flat.copy_(tensor.reshape(-1))
+        if tensor.data_ptr() != flat.data_ptr() or not tensor.is_contiguous():
+            flat.copy_(tensor.reshape(-1))
         res = torch.ops.symm_mem.one_shot_all_reduce(flat, "sum", symm_group_name).view_as(tensor)
         if out is not None:
             out.copy_(res)

@@ -84,6 +84,18 @@ ops:
     default: cuda
     fallback: triton
 
+  fused_rms_norm_fp8_quant:
+    default: cuda
+    fallback: reference
+
+  rms_norm_gated:
+    default: cuda
+    fallback: reference
+
+  layer_norm:
+    default: cuda
+    fallback: reference
+
   indexer_rope_write_paged_kv:
     default: cuda
     fallback: triton

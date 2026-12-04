@@ -13,8 +13,12 @@ namespace {
 constexpr int MHC_STREAMS = 4;
 constexpr int MHC_MIX_DIM = MHC_STREAMS * (2 + MHC_STREAMS);  // 24
 constexpr int MHC_SPLIT_K = 32;
+constexpr int MHC_FUSED_SPLIT_K = 16;
 constexpr int MHC_ROWS_PER_BLK = 4;
 constexpr int MHC_ROW_GROUPS = MHC_MIX_DIM / MHC_ROWS_PER_BLK;  // 6
+
+// Self-resetting per-token CTA arrival counter for single-kernel fused mHC4 decode (M <= 8).
+__device__ uint32_t g_mhc4_arrive_cnt[16];
 
 // ============================================================================
 // 1. mhc4_post: 4-stream residual combination + branch output expansion
@@ -405,6 +409,233 @@ __global__ void mhc4_sinkhorn_norm_quant_kernel(
     }
 }
 
+// ============================================================================
+// 4. Single-Kernel Fused mHC4 Pre-Mix + Sinkhorn-20 + RMSNorm + 1x128 FP8 Quant
+//    (for M <= 8 decode, H % 128 == 0):
+//    - Grid: (MHC_FUSED_SPLIT_K=16, MHC_ROW_GROUPS=6, M) = 96 CTAs/token, 256 threads/CTA
+//    - Phase 1: all 96 CTAs saturate SMs computing Split-K GEMM + sqrsum -> scratch
+//    - Phase 2: last arriving CTA resets counter & runs Sinkhorn + RMSNorm + FP8 quant
+//    - Eliminates 2nd kernel launch & inter-kernel barrier (180 -> 90 launches/step)!
+// ============================================================================
+__global__ void mhc4_fused_norm_quant_kernel(
+    const __nv_bfloat16* __restrict__ residual,  // [M, 4, H]
+    const __nv_bfloat16* __restrict__ hc_fn,     // [24, 4*H]
+    const float* __restrict__ hc_scale,          // [3]
+    const float* __restrict__ hc_base,           // [24]
+    const __nv_bfloat16* __restrict__ norm_w,    // [H]
+    float* __restrict__ scratch,                 // [>=16, M, 25]
+    __nv_bfloat16* __restrict__ y_bf16,          // [M, H]
+    float* __restrict__ post_mix,                // [M, 4]
+    float* __restrict__ comb_mix,                // [M, 4, 4]
+    __nv_fp8_e4m3* __restrict__ y_fp8,           // optional [M, H]
+    float* __restrict__ y_scale,                 // optional [M, H/128]
+    int64_t M,
+    int64_t H,
+    float rms_eps,
+    float hc_pre_eps,
+    float hc_sinkhorn_eps,
+    float post_mult,
+    int sinkhorn_iters,
+    float norm_eps
+) {
+    const int split = blockIdx.x;    // 0..15
+    const int row_grp = blockIdx.y;  // 0..5
+    const int64_t m = blockIdx.z;
+    const int tid = threadIdx.x;     // 0..255 (8 warps)
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int row_base = row_grp * MHC_ROWS_PER_BLK;
+
+    const int64_t K_vec = (4 * H) >> 3;
+    const int64_t vecs_per_split = K_vec / MHC_FUSED_SPLIT_K;
+    const int64_t start_vec = split * vecs_per_split;
+    const int64_t end_vec = (split == MHC_FUSED_SPLIT_K - 1) ? K_vec : (start_vec + vecs_per_split);
+
+    const uint4* x_row = reinterpret_cast<const uint4*>(residual + m * (4 * H));
+    const uint4* fn0 = reinterpret_cast<const uint4*>(hc_fn) + (row_base + 0) * K_vec;
+    const uint4* fn1 = reinterpret_cast<const uint4*>(hc_fn) + (row_base + 1) * K_vec;
+    const uint4* fn2 = reinterpret_cast<const uint4*>(hc_fn) + (row_base + 2) * K_vec;
+    const uint4* fn3 = reinterpret_cast<const uint4*>(hc_fn) + (row_base + 3) * K_vec;
+
+    float sq_acc = 0.0f;
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    for (int64_t v = start_vec + tid; v < end_vec; v += 256) {
+        uint4 xv = x_row[v];
+        const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
+        float xf[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) xf[k] = __bfloat162float(xb[k]);
+        if (row_grp == 0) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) sq_acc = fmaf(xf[k], xf[k], sq_acc);
+        }
+        uint4 wv0 = fn0[v], wv1 = fn1[v], wv2 = fn2[v], wv3 = fn3[v];
+        const __nv_bfloat16* wb0 = reinterpret_cast<const __nv_bfloat16*>(&wv0);
+        const __nv_bfloat16* wb1 = reinterpret_cast<const __nv_bfloat16*>(&wv1);
+        const __nv_bfloat16* wb2 = reinterpret_cast<const __nv_bfloat16*>(&wv2);
+        const __nv_bfloat16* wb3 = reinterpret_cast<const __nv_bfloat16*>(&wv3);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            d0 = fmaf(xf[k], __bfloat162float(wb0[k]), d0);
+            d1 = fmaf(xf[k], __bfloat162float(wb1[k]), d1);
+            d2 = fmaf(xf[k], __bfloat162float(wb2[k]), d2);
+            d3 = fmaf(xf[k], __bfloat162float(wb3[k]), d3);
+        }
+    }
+
+    __shared__ float s_red[8][5];
+    d0 = warp_reduce_sum(d0);
+    d1 = warp_reduce_sum(d1);
+    d2 = warp_reduce_sum(d2);
+    d3 = warp_reduce_sum(d3);
+    if (row_grp == 0) sq_acc = warp_reduce_sum(sq_acc);
+    if (lane == 0) {
+        s_red[wid][0] = d0;
+        s_red[wid][1] = d1;
+        s_red[wid][2] = d2;
+        s_red[wid][3] = d3;
+        s_red[wid][4] = sq_acc;
+    }
+    __syncthreads();
+
+    float* out_base = scratch + (split * M + m) * 25;
+    if (tid < 5) {
+        float s = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) s += s_red[w][tid];
+        if (tid < 4) {
+            out_base[row_base + tid] = s;
+        } else if (row_grp == 0) {
+            out_base[24] = s;
+        }
+    }
+    __syncthreads();
+
+    __shared__ bool s_is_last;
+    if (tid == 0) {
+        __threadfence();
+        uint32_t prev = atomicAdd(&g_mhc4_arrive_cnt[m], 1u);
+        s_is_last = (prev == static_cast<uint32_t>(MHC_FUSED_SPLIT_K * MHC_ROW_GROUPS - 1));
+        if (s_is_last) {
+            g_mhc4_arrive_cnt[m] = 0u;
+        }
+    }
+    __syncthreads();
+    if (!s_is_last) return;
+
+    // ---- Phase 2: Last arriving CTA computes Sinkhorn + 4-stream mix + RMSNorm + FP8 quant ----
+    __shared__ float s_mixes[MHC_MIX_DIM];
+    __shared__ float s_pre[MHC_STREAMS];
+    __shared__ float s_rms_inv;
+    __shared__ float s_norm_inv;
+
+    if (tid < 25) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < MHC_FUSED_SPLIT_K; ++s) {
+            acc += scratch[(s * M + m) * 25 + tid];
+        }
+        if (tid == 24) {
+            s_rms_inv = rsqrtf(acc / static_cast<float>(MHC_STREAMS * H) + rms_eps);
+        } else {
+            s_mixes[tid] = acc;
+        }
+    }
+    __syncthreads();
+
+    if (tid < 4) {
+        const float rms_inv = s_rms_inv;
+        s_pre[tid] = sigmoid_f32(s_mixes[tid] * rms_inv * hc_scale[0] + hc_base[tid]) + hc_pre_eps;
+        post_mix[m * 4 + tid] = sigmoid_f32(s_mixes[tid + 4] * rms_inv * hc_scale[1] + hc_base[tid + 4]) * post_mult;
+    }
+    // Warp 1 (lanes 0..15) runs Sinkhorn-20 in parallel
+    if (wid == 1 && lane < 16) {
+        float raw_c = s_mixes[8 + lane] * s_rms_inv * hc_scale[2] + hc_base[8 + lane];
+        comb_mix[m * 16 + lane] = sinkhorn4x4_lane16(raw_c, sinkhorn_iters, hc_sinkhorn_eps);
+    }
+    __syncthreads();
+
+    const float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
+    const int hw_id = tid >> 4;         // 0..15
+    const int hw_lane = tid & 15;       // 0..15
+    const int64_t H_vec = H >> 3;
+    const int64_t num_groups = H >> 7;
+    const uint4* r_base = reinterpret_cast<const uint4*>(residual + m * (4 * H));
+    const uint4* w_ptr = reinterpret_cast<const uint4*>(norm_w);
+    uint4* y_bf16_ptr = reinterpret_cast<uint4*>(y_bf16 + m * H);
+    __nv_fp8_e4m3* y_fp8_row = y_fp8 ? (y_fp8 + m * H) : nullptr;
+    float* y_sc_row = y_scale ? (y_scale + m * num_groups) : nullptr;
+
+    // Register-cached path for H <= 4096 (up to 2 groups per half-warp, zero reload of residual!)
+    if (num_groups <= 32) {
+        float h_mix[2][8];
+        float sum_sq = 0.0f;
+        int c = 0;
+        for (int64_t grp = hw_id; grp < num_groups; grp += 16) {
+            const int64_t v_idx = grp * 16 + hw_lane;
+            uint4 rv0 = r_base[0 * H_vec + v_idx];
+            uint4 rv1 = r_base[1 * H_vec + v_idx];
+            uint4 rv2 = r_base[2 * H_vec + v_idx];
+            uint4 rv3 = r_base[3 * H_vec + v_idx];
+            const __nv_bfloat16* r0 = reinterpret_cast<const __nv_bfloat16*>(&rv0);
+            const __nv_bfloat16* r1 = reinterpret_cast<const __nv_bfloat16*>(&rv1);
+            const __nv_bfloat16* r2 = reinterpret_cast<const __nv_bfloat16*>(&rv2);
+            const __nv_bfloat16* r3 = reinterpret_cast<const __nv_bfloat16*>(&rv3);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float v = p0 * __bfloat162float(r0[k]) + p1 * __bfloat162float(r1[k])
+                        + p2 * __bfloat162float(r2[k]) + p3 * __bfloat162float(r3[k]);
+                h_mix[c][k] = v;
+                sum_sq = fmaf(v, v, sum_sq);
+            }
+            ++c;
+        }
+        float total_sq = block_reduce_sum(sum_sq);
+        if (tid == 0) {
+            s_norm_inv = rsqrtf(total_sq / static_cast<float>(H) + norm_eps);
+        }
+        __syncthreads();
+        const float norm_inv = s_norm_inv;
+
+        c = 0;
+        for (int64_t grp = hw_id; grp < num_groups; grp += 16) {
+            const int64_t v_idx = grp * 16 + hw_lane;
+            uint4 wu = w_ptr[v_idx];
+            const __nv_bfloat16* wp = reinterpret_cast<const __nv_bfloat16*>(&wu);
+            uint4 bu;
+            __nv_bfloat16* bp = reinterpret_cast<__nv_bfloat16*>(&bu);
+            float yf[8];
+            float local_amax = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                __nv_bfloat16 normed = __float2bfloat16(h_mix[c][k] * norm_inv);
+                __nv_bfloat16 y_bf = __hmul(normed, wp[k]);
+                bp[k] = y_bf;
+                float f = __bfloat162float(y_bf);
+                yf[k] = f;
+                local_amax = fmaxf(local_amax, fabsf(f));
+            }
+            y_bf16_ptr[v_idx] = bu;
+
+            if (y_fp8_row != nullptr) {
+                #pragma unroll
+                for (int offset = 8; offset > 0; offset >>= 1) {
+                    local_amax = fmaxf(local_amax, __shfl_xor_sync(0xffffffffu, local_amax, offset, 16));
+                }
+                float scale = compute_fp8_e4m3_scale(local_amax);
+                if (hw_lane == 0) y_sc_row[grp] = scale;
+                float inv_scale = 1.0f / scale;
+                uint2 fp8_pack;
+                __nv_fp8_e4m3* fp = reinterpret_cast<__nv_fp8_e4m3*>(&fp8_pack);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) fp[k] = float_to_fp8_e4m3_clamped(yf[k] * inv_scale);
+                reinterpret_cast<uint2*>(y_fp8_row)[v_idx] = fp8_pack;
+            }
+            ++c;
+        }
+    }
+}
+
 }  // namespace
 
 void mhc4_post_cuda(
@@ -476,6 +707,44 @@ void mhc4_norm_fp8_quant_cuda(
     if (M == 0) return;
 
     auto stream = get_current_cuda_stream();
+
+    __nv_fp8_e4m3* fp8_ptr = nullptr;
+    float* scale_ptr = nullptr;
+    if (y_fp8.has_value() && y_scale.has_value()) {
+        LIGHTOPS_CHECK_INPUT(*y_fp8);
+        LIGHTOPS_CHECK_INPUT(*y_scale);
+        fp8_ptr = reinterpret_cast<__nv_fp8_e4m3*>(y_fp8->data_ptr<at::Float8_e4m3fn>());
+        scale_ptr = y_scale->data_ptr<float>();
+    }
+
+    // Single-kernel fused mHC4 + Sinkhorn + RMSNorm + FP8 quant path for decode (M <= 8, H <= 4096)
+    if (M <= 8 && H <= 4096) {
+        dim3 grid_f(MHC_FUSED_SPLIT_K, MHC_ROW_GROUPS, static_cast<unsigned int>(M));
+        mhc4_fused_norm_quant_kernel<<<grid_f, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(residual.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(hc_fn.data_ptr<at::BFloat16>()),
+            hc_scale.data_ptr<float>(),
+            hc_base.data_ptr<float>(),
+            reinterpret_cast<const __nv_bfloat16*>(norm_weight.data_ptr<at::BFloat16>()),
+            scratch.data_ptr<float>(),
+            reinterpret_cast<__nv_bfloat16*>(y_bf16.data_ptr<at::BFloat16>()),
+            post_mix.data_ptr<float>(),
+            comb_mix.data_ptr<float>(),
+            fp8_ptr,
+            scale_ptr,
+            M,
+            H,
+            static_cast<float>(rms_eps),
+            static_cast<float>(hc_pre_eps),
+            static_cast<float>(hc_sinkhorn_eps),
+            static_cast<float>(post_mult),
+            static_cast<int>(sinkhorn_iters),
+            static_cast<float>(norm_eps)
+        );
+        LIGHTOPS_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     const int64_t K_vec = (4 * H) / 8;
 
     dim3 grid1(MHC_SPLIT_K, MHC_ROW_GROUPS, static_cast<unsigned int>(M));
@@ -488,15 +757,6 @@ void mhc4_norm_fp8_quant_cuda(
         K_vec
     );
     LIGHTOPS_CUDA_CHECK(cudaGetLastError());
-
-    __nv_fp8_e4m3* fp8_ptr = nullptr;
-    float* scale_ptr = nullptr;
-    if (y_fp8.has_value() && y_scale.has_value()) {
-        LIGHTOPS_CHECK_INPUT(*y_fp8);
-        LIGHTOPS_CHECK_INPUT(*y_scale);
-        fp8_ptr = reinterpret_cast<__nv_fp8_e4m3*>(y_fp8->data_ptr<at::Float8_e4m3fn>());
-        scale_ptr = y_scale->data_ptr<float>();
-    }
 
     dim3 grid2(static_cast<unsigned int>(M));
     dim3 block2(544);  // 16 warps (512) for norm+fp8 + 1 warp (32) for concurrent Sinkhorn-20

@@ -53,6 +53,29 @@ register_isa(
 register_isa(
     OpISASpec(name="fp8_dynamic_quant", domain="quant", supported_dtypes=("bf16", "fp16"))
 )
+register_isa(
+    OpISASpec(
+        name="fused_rms_norm_fp8_quant",
+        domain="norm_residual",
+        supported_dtypes=("bf16",),
+        fuses_from=("rms_norm", "fp8_dynamic_quant"),
+    )
+)
+register_isa(
+    OpISASpec(
+        name="rms_norm_gated",
+        domain="norm_residual",
+        supported_dtypes=("bf16", "fp16", "fp32"),
+        fuses_from=("rms_norm", "sigmoid", "mul"),
+    )
+)
+register_isa(
+    OpISASpec(
+        name="layer_norm",
+        domain="norm_residual",
+        supported_dtypes=("bf16", "fp16", "fp32"),
+    )
+)
 
 _GATE_UP_SPEC = TensorSpec(
     name="gate_up",
@@ -134,6 +157,85 @@ def rms_norm(
         out=out,
         phase=phase,
         dtype=_DTYPE_TAG.get(x.dtype, "any"),
+        num_tokens=x.shape[0] if x.ndim >= 2 else 1,
+        backend=backend,
+    )
+
+
+def fused_rms_norm_fp8_quant(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    *,
+    return_bf16: bool = True,
+    out_bf16: torch.Tensor | None = None,
+    out_fp8: torch.Tensor | None = None,
+    out_scale: torch.Tensor | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Fused RMSNorm + dynamic 1x128 FP8 E4M3 quantization in a single kernel."""
+    return dispatch(
+        "fused_rms_norm_fp8_quant",
+        x,
+        weight,
+        eps=eps,
+        return_bf16=return_bf16,
+        out_bf16=out_bf16,
+        out_fp8=out_fp8,
+        out_scale=out_scale,
+        phase=phase,
+        dtype=_DTYPE_TAG.get(x.dtype, "bf16"),
+        num_tokens=x.shape[0] if x.ndim >= 2 else 1,
+        backend=backend,
+    )
+
+
+def rms_norm_gated(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    gate: torch.Tensor,
+    eps: float = 1e-6,
+    *,
+    out: torch.Tensor | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> torch.Tensor:
+    """Fused RMSNorm(x, weight, eps) * sigmoid(gate) in a single kernel."""
+    return dispatch(
+        "rms_norm_gated",
+        x,
+        weight,
+        gate,
+        eps=eps,
+        out=out,
+        phase=phase,
+        dtype=_DTYPE_TAG.get(x.dtype, "bf16"),
+        num_tokens=x.shape[0] if x.ndim >= 2 else 1,
+        backend=backend,
+    )
+
+
+def layer_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    eps: float = 1e-5,
+    *,
+    out: torch.Tensor | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> torch.Tensor:
+    """Native LayerNorm (eliminates at::native::vectorized_layer_norm)."""
+    return dispatch(
+        "layer_norm",
+        x,
+        weight,
+        bias=bias,
+        eps=eps,
+        out=out,
+        phase=phase,
+        dtype=_DTYPE_TAG.get(x.dtype, "bf16"),
         num_tokens=x.shape[0] if x.ndim >= 2 else 1,
         backend=backend,
     )

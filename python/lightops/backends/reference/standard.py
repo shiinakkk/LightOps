@@ -34,5 +34,10 @@ def bf16_gemm_ref(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return F.linear(x, weight, bias)
+    y = F.linear(x, weight, bias)
+    if out is not None:
+        out.copy_(y)
+        return out
+    return y

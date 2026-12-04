@@ -33,9 +33,12 @@ from lightops.ops.memory import hicache_dma_transfer
 from lightops.ops.moe import moe_masked_combine, moe_masked_scatter_fp8, moe_topk_route
 from lightops.ops.norm_residual import (
     fp8_dynamic_quant,
+    fused_rms_norm_fp8_quant,
+    layer_norm,
     mhc4_post_expand,
     mhc4_pre_norm_fp8_quant,
     rms_norm,
+    rms_norm_gated,
     silu_and_mul_fp8_quant,
 )
 from lightops.ops.spec import mtp_verify_accept, sample_tokens
@@ -58,6 +61,7 @@ __all__ = [
     "fp8_dynamic_quant",
     "fp8_grouped_gemm_contiguous",
     "fp8_grouped_gemm_masked",
+    "fused_rms_norm_fp8_quant",
     "get_fusion_rule",
     "get_isa",
     "hicache_dma_transfer",
@@ -65,6 +69,7 @@ __all__ = [
     "kda_chunk_prefill",
     "kda_recurrent_decode",
     "kda_replayssm_verify",
+    "layer_norm",
     "list_fusion_rules",
     "list_isa",
     "mhc4_post_expand",
@@ -76,6 +81,7 @@ __all__ = [
     "register_fusion_rule",
     "register_isa",
     "rms_norm",
+    "rms_norm_gated",
     "sample_tokens",
     "silu_and_mul_fp8_quant",
     "tp_allreduce",

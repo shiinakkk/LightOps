@@ -108,6 +108,80 @@ def rms_norm_ref(
 
 
 @register_kernel(
+    op="fused_rms_norm_fp8_quant",
+    backend="reference",
+    arches=("any",),
+    dtypes=("any",),
+    phases=("prefill", "decode", "verify"),
+    priority=1,
+    graph_safe=True,
+    source="LightOps pure PyTorch golden reference",
+)
+def fused_rms_norm_fp8_quant_ref(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    *,
+    return_bf16: bool = True,
+    out_bf16: torch.Tensor | None = None,
+    out_fp8: torch.Tensor | None = None,
+    out_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    y = rms_norm_ref(x, weight, eps=eps, out=out_bf16 if return_bf16 else None)
+    q, s = fp8_dynamic_quant_ref(y, out_fp8=out_fp8, out_scale=out_scale)
+    return (y if return_bf16 else None), q, s
+
+
+@register_kernel(
+    op="rms_norm_gated",
+    backend="reference",
+    arches=("any",),
+    dtypes=("any",),
+    phases=("prefill", "decode", "verify"),
+    priority=1,
+    graph_safe=True,
+    source="LightOps pure PyTorch golden reference",
+)
+def rms_norm_gated_ref(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    gate: torch.Tensor,
+    eps: float = 1e-6,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    y = rms_norm_ref(x, weight, eps=eps)
+    res = (y.float() * torch.sigmoid(gate.float())).to(x.dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
+@register_kernel(
+    op="layer_norm",
+    backend="reference",
+    arches=("any",),
+    dtypes=("any",),
+    phases=("prefill", "decode", "verify"),
+    priority=1,
+    graph_safe=True,
+    source="LightOps pure PyTorch golden reference",
+)
+def layer_norm_ref(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    eps: float = 1e-5,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    y = F.layer_norm(x, (x.shape[-1],), weight, bias, eps)
+    if out is not None:
+        out.copy_(y)
+        return out
+    return y
+
+
+@register_kernel(
     op="mhc4_post_expand",
     backend="reference",
     arches=("any",),
