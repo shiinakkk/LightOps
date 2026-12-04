@@ -949,6 +949,108 @@ __global__ __launch_bounds__(128, 8) void fp8_grouped_gemm_masked_decode_kernel(
     }
 }
 
+// ============================================================================
+// 5. Output-Stationary Fused MoE W2 FP8 GEMM + Weighted Combine + Shared Add
+//    Eliminates moe_masked_combine_bf16_kernel AND intermediate w2_out buffer completely!
+//    - Grid: (N / 8, M), Block: 128 (4 warps x 2 output rows/warp = 8 rows/CTA)
+//    - Each warp loops over all K_top active experts for the same 2 output channels,
+//      folds topk_weights[m, k] into the FP32 block scale, does ONE warp_reduce_sum,
+//      adds shared_out[m, n], and writes directly to out (e.g. symm_buf)!
+// ============================================================================
+__global__ __launch_bounds__(128, 8) void moe_fp8_w2_combine_decode_kernel(
+    const __nv_fp8_e4m3* __restrict__ A,         // [G, M_max, K]
+    const float* __restrict__ A_s,               // [G, M_max, K/128]
+    const __nv_fp8_e4m3* __restrict__ B,         // [G, N, K]
+    const float* __restrict__ B_s,               // [G, N/128, K/128]
+    const int32_t* __restrict__ topk_ids,        // [M, K_top]
+    const float* __restrict__ topk_weights,      // [M, K_top]
+    const int32_t* __restrict__ slot_pos,        // [M, K_top]
+    const __nv_bfloat16* __restrict__ shared_out,// optional [M, N]
+    __nv_bfloat16* __restrict__ out,             // [M, N]
+    uint32_t M_max,
+    uint32_t N,
+    uint32_t K,
+    uint32_t K_top
+) {
+    constexpr uint32_t ROWS_PER_WARP = 2;
+    constexpr uint32_t ROWS_PER_BLK = 4 * ROWS_PER_WARP;  // 8
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31;
+    const uint32_t lane_in_blk = lane & 7;  // 0..7 (16 FP8 bytes each = 128 elems)
+    const uint32_t k_grp = lane >> 3;       // 0..3 (4 K-blocks = 512 elems per step)
+
+    const uint32_t m = blockIdx.y;
+    const uint32_t n_base = blockIdx.x * ROWS_PER_BLK + wid * ROWS_PER_WARP;
+    if (n_base >= N) return;
+
+    const uint32_t K_blocks = K >> 7;
+    const uint32_t N_blocks = N >> 7;
+    const uint32_t K_vec = K >> 4;
+    const uint32_t n_blk = n_base >> 7;
+
+    const uint4* A_u4 = reinterpret_cast<const uint4*>(A);
+    const uint4* B_u4 = reinterpret_cast<const uint4*>(B);
+    const int32_t* ids_m = topk_ids + static_cast<uint64_t>(m) * K_top;
+    const float* w_m = topk_weights + static_cast<uint64_t>(m) * K_top;
+    const int32_t* sp_m = slot_pos + static_cast<uint64_t>(m) * K_top;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (uint32_t k = 0; k < K_top; ++k) {
+        const int32_t e = __ldg(&ids_m[k]);
+        const int32_t s = __ldg(&sp_m[k]);
+        if (e < 0 || s < 0 || static_cast<uint32_t>(s) >= M_max) continue;
+        const float wk = __ldg(&w_m[k]);
+
+        const uint64_t a_row = static_cast<uint64_t>(e) * M_max + static_cast<uint32_t>(s);
+        const uint64_t b_row0 = static_cast<uint64_t>(e) * N + n_base;
+        const uint64_t sfb_row = static_cast<uint64_t>(e) * N_blocks + n_blk;
+
+        for (uint32_t kb = k_grp; kb < K_blocks; kb += 4u) {
+            const uint32_t vec_off = (kb << 3) + lane_in_blk;
+            uint4 av = __ldg(&A_u4[a_row * K_vec + vec_off]);
+            uint4 bv0 = __ldg(&B_u4[(b_row0 + 0) * K_vec + vec_off]);
+            uint4 bv1 = __ldg(&B_u4[(b_row0 + 1) * K_vec + vec_off]);
+            const float scale = wk * __ldg(&A_s[a_row * K_blocks + kb]) * __ldg(&B_s[sfb_row * K_blocks + kb]);
+
+            const uint32_t* a32 = reinterpret_cast<const uint32_t*>(&av);
+            const uint32_t* b32_0 = reinterpret_cast<const uint32_t*>(&bv0);
+            const uint32_t* b32_1 = reinterpret_cast<const uint32_t*>(&bv1);
+            float d0 = 0.0f, d1 = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                float4 af = fp8x4_e4m3_to_float4(a32[w]);
+                float4 bf0 = fp8x4_e4m3_to_float4(b32_0[w]);
+                float4 bf1 = fp8x4_e4m3_to_float4(b32_1[w]);
+                d0 = fmaf(af.x, bf0.x, d0);
+                d0 = fmaf(af.y, bf0.y, d0);
+                d0 = fmaf(af.z, bf0.z, d0);
+                d0 = fmaf(af.w, bf0.w, d0);
+                d1 = fmaf(af.x, bf1.x, d1);
+                d1 = fmaf(af.y, bf1.y, d1);
+                d1 = fmaf(af.z, bf1.z, d1);
+                d1 = fmaf(af.w, bf1.w, d1);
+            }
+            acc0 = fmaf(d0, scale, acc0);
+            acc1 = fmaf(d1, scale, acc1);
+        }
+    }
+
+    float sum0 = warp_reduce_sum(acc0);
+    float sum1 = warp_reduce_sum(acc1);
+    if (lane == 0) {
+        if (shared_out != nullptr) {
+            sum0 += __bfloat162float(shared_out[static_cast<uint64_t>(m) * N + n_base + 0]);
+            sum1 += __bfloat162float(shared_out[static_cast<uint64_t>(m) * N + n_base + 1]);
+        }
+        out[static_cast<uint64_t>(m) * N + n_base + 0] = __float2bfloat16_rn(sum0);
+        out[static_cast<uint64_t>(m) * N + n_base + 1] = __float2bfloat16_rn(sum1);
+    }
+}
+
 template <GemmMode MODE, uint32_t BN, uint32_t NUM_STAGES>
 void launch_sm100_gemm_impl(
     const void* a_ptr, uint64_t a_rows, uint32_t K,
@@ -1213,6 +1315,56 @@ void fp8_grouped_gemm_masked_sm100_cuda(
         <<<static_cast<uint32_t>(num_sms), 256, sizeof(SmemSwap), get_current_cuda_stream()>>>(
             tma_a, tma_b, tma_sfa, tma_sfb, tma_c, masked_m.data_ptr<int32_t>(), M_max, N, K, G
         );
+    LIGHTOPS_CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_fp8_w2_combine_decode_cuda(
+    const torch::Tensor& a,
+    const torch::Tensor& a_scale,
+    const torch::Tensor& b,
+    const torch::Tensor& b_scale,
+    const torch::Tensor& topk_ids,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& slot_pos,
+    c10::optional<torch::Tensor> shared_out,
+    torch::Tensor& out
+) {
+    LIGHTOPS_CHECK_INPUT(a);
+    LIGHTOPS_CHECK_INPUT(a_scale);
+    LIGHTOPS_CHECK_INPUT(b);
+    LIGHTOPS_CHECK_INPUT(b_scale);
+    LIGHTOPS_CHECK_INPUT(topk_ids);
+    LIGHTOPS_CHECK_INPUT(topk_weights);
+    LIGHTOPS_CHECK_INPUT(slot_pos);
+    LIGHTOPS_CHECK_INPUT(out);
+
+    const uint32_t M = static_cast<uint32_t>(topk_ids.size(0));
+    const uint32_t K_top = static_cast<uint32_t>(topk_ids.size(1));
+    const uint32_t M_max = static_cast<uint32_t>(a.size(1));
+    const uint32_t K = static_cast<uint32_t>(a.size(2));
+    const uint32_t N = static_cast<uint32_t>(b.size(1));
+    TORCH_CHECK(K % 128 == 0 && N % 8 == 0, "moe_fp8_w2_combine_decode requires K % 128 == 0 and N % 8 == 0");
+    if (M == 0) return;
+
+    const __nv_bfloat16* shared_ptr = nullptr;
+    if (shared_out.has_value()) {
+        LIGHTOPS_CHECK_INPUT(*shared_out);
+        shared_ptr = reinterpret_cast<const __nv_bfloat16*>(shared_out->data_ptr<at::BFloat16>());
+    }
+
+    dim3 grid(static_cast<unsigned int>((N + 7u) / 8u), static_cast<unsigned int>(M));
+    moe_fp8_w2_combine_decode_kernel<<<grid, 128, 0, get_current_cuda_stream()>>>(
+        reinterpret_cast<const __nv_fp8_e4m3*>(a.data_ptr<at::Float8_e4m3fn>()),
+        a_scale.data_ptr<float>(),
+        reinterpret_cast<const __nv_fp8_e4m3*>(b.data_ptr<at::Float8_e4m3fn>()),
+        b_scale.data_ptr<float>(),
+        topk_ids.data_ptr<int32_t>(),
+        topk_weights.data_ptr<float>(),
+        slot_pos.data_ptr<int32_t>(),
+        shared_ptr,
+        reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+        M_max, N, K, K_top
+    );
     LIGHTOPS_CUDA_CHECK(cudaGetLastError());
 }
 

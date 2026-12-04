@@ -23,6 +23,10 @@ ops:
     default: cuda
     fallback: reference
 
+  moe_fp8_w2_combine:
+    default: cuda
+    fallback: reference
+
   kda_chunk_prefill:
     prefill: triton
     fallback: reference

@@ -123,3 +123,45 @@ def moe_masked_combine_ref(
         out.copy_(res)
         return out
     return res
+
+
+@register_kernel(
+    op="moe_fp8_w2_combine",
+    backend="reference",
+    arches=("any",),
+    dtypes=("any",),
+    phases=("prefill", "decode", "verify"),
+    priority=1,
+    graph_safe=True,
+    source="LightOps pure PyTorch MoE W2 FP8 GEMM + weighted combine reference",
+)
+def moe_fp8_w2_combine_ref(
+    a_fp8: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_fp8: torch.Tensor,
+    b_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    slot_pos: torch.Tensor,
+    *,
+    shared_out: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    from lightops.backends.reference.gemm import fp8_block_gemm_ref
+
+    m, k_top = topk_ids.shape
+    n = b_fp8.shape[1]
+    acc = shared_out.float().clone() if shared_out is not None else torch.zeros((m, n), dtype=torch.float32, device=a_fp8.device)
+    for mi in range(m):
+        for ki in range(k_top):
+            e = int(topk_ids[mi, ki].item())
+            s = int(slot_pos[mi, ki].item())
+            if e < 0 or s < 0:
+                continue
+            y_e = fp8_block_gemm_ref(a_fp8[e, s : s + 1], a_scale[e, s : s + 1], b_fp8[e], b_scale[e])
+            acc[mi] += topk_weights[mi, ki].float() * y_e[0].float()
+    res = acc.to(torch.bfloat16)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res

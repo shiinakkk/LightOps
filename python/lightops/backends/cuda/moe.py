@@ -110,3 +110,44 @@ def moe_masked_combine_cuda(
         res,
     )
     return res
+
+
+@register_kernel(
+    op="moe_fp8_w2_combine",
+    backend="cuda",
+    arches=("sm103", "sm100", "sm90"),
+    dtypes=("fp8_e4m3",),
+    phases=("decode", "verify"),
+    priority=95,
+    graph_safe=True,
+    source="LightOps native CUDA output-stationary MoE W2 FP8 GEMM + combine + shared add (fp8_block_gemm_sm100.cu)",
+)
+def moe_fp8_w2_combine_cuda(
+    a_fp8: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_fp8: torch.Tensor,
+    b_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    slot_pos: torch.Tensor,
+    *,
+    shared_out: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    import lightops._lightops_C  # noqa: F401
+
+    m = topk_ids.shape[0]
+    n = b_fp8.shape[1]
+    res = out if out is not None else torch.empty((m, n), dtype=torch.bfloat16, device=a_fp8.device)
+    torch.ops._lightops_C.moe_fp8_w2_combine_decode(
+        a_fp8.contiguous(),
+        a_scale.contiguous(),
+        b_fp8.contiguous(),
+        b_scale.contiguous(),
+        topk_ids.to(torch.int32).contiguous(),
+        topk_weights.float().contiguous(),
+        slot_pos.to(torch.int32).contiguous(),
+        shared_out.contiguous() if shared_out is not None else None,
+        res,
+    )
+    return res

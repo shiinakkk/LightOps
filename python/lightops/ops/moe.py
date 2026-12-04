@@ -127,3 +127,46 @@ def moe_masked_combine(
         num_tokens=topk_ids.shape[0],
         backend=backend,
     )
+
+
+register_isa(
+    OpISASpec(
+        name="moe_fp8_w2_combine",
+        domain="moe",
+        supported_dtypes=("fp8_e4m3",),
+        fuses_from=("fp8_grouped_gemm_masked", "moe_masked_combine"),
+    )
+)
+
+
+def moe_fp8_w2_combine(
+    a_fp8: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_fp8: torch.Tensor,
+    b_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    slot_pos: torch.Tensor,
+    *,
+    shared_out: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> torch.Tensor:
+    """Output-stationary fused MoE W2 FP8 GEMM + weighted combine + optional shared residual add."""
+    return dispatch(
+        "moe_fp8_w2_combine",
+        a_fp8,
+        a_scale,
+        b_fp8,
+        b_scale,
+        topk_ids,
+        topk_weights,
+        slot_pos,
+        shared_out=shared_out,
+        out=out,
+        phase=phase,
+        dtype="fp8_e4m3",
+        num_tokens=topk_ids.shape[0],
+        backend=backend,
+    )

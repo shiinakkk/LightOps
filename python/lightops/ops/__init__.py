@@ -30,7 +30,7 @@ from lightops.ops.kda import (
     kda_replayssm_verify,
 )
 from lightops.ops.memory import hicache_dma_transfer
-from lightops.ops.moe import moe_masked_combine, moe_masked_scatter_fp8, moe_topk_route
+from lightops.ops.moe import moe_fp8_w2_combine, moe_masked_combine, moe_masked_scatter_fp8, moe_topk_route
 from lightops.ops.norm_residual import (
     fp8_dynamic_quant,
     fused_rms_norm_fp8_quant,
@@ -76,6 +76,7 @@ __all__ = [
     "mhc4_post_expand",
     "mhc4_post_pre_norm_fp8_quant",
     "mhc4_pre_norm_fp8_quant",
+    "moe_fp8_w2_combine",
     "moe_masked_combine",
     "moe_masked_scatter_fp8",
     "moe_topk_route",

@@ -135,6 +135,17 @@ void fp8_grouped_gemm_masked_sm100_cuda(
     torch::Tensor& out,
     int64_t expected_m
 );
+void moe_fp8_w2_combine_decode_cuda(
+    const torch::Tensor& a,
+    const torch::Tensor& a_scale,
+    const torch::Tensor& b,
+    const torch::Tensor& b_scale,
+    const torch::Tensor& topk_ids,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& slot_pos,
+    c10::optional<torch::Tensor> shared_out,
+    torch::Tensor& out
+);
 void bf16_gemm_cuda(
     const torch::Tensor& a,
     const torch::Tensor& b,
@@ -353,6 +364,7 @@ TORCH_LIBRARY(_lightops_C, m) {
     m.def("fp8_block_gemm_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor(a!) out) -> ()");
     m.def("fp8_grouped_gemm_contiguous_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor m_indices, Tensor(a!) out) -> ()");
     m.def("fp8_grouped_gemm_masked_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor masked_m, Tensor(a!) out, int expected_m) -> ()");
+    m.def("moe_fp8_w2_combine_decode(Tensor a, Tensor a_scale, Tensor b, Tensor b_scale, Tensor topk_ids, Tensor topk_weights, Tensor slot_pos, Tensor? shared_out, Tensor(a!) out) -> ()");
     m.def("bf16_gemm(Tensor a, Tensor b, Tensor(a!) out) -> ()");
     m.def("bf16_head_gemm_nt(Tensor x, Tensor w, Tensor(a!) out) -> ()");
 #endif
@@ -407,6 +419,7 @@ TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
     m.impl("fp8_block_gemm_sm100", &lightops::fp8_block_gemm_sm100_cuda);
     m.impl("fp8_grouped_gemm_contiguous_sm100", &lightops::fp8_grouped_gemm_contiguous_sm100_cuda);
     m.impl("fp8_grouped_gemm_masked_sm100", &lightops::fp8_grouped_gemm_masked_sm100_cuda);
+    m.impl("moe_fp8_w2_combine_decode", &lightops::moe_fp8_w2_combine_decode_cuda);
     m.impl("bf16_gemm", &lightops::bf16_gemm_cuda);
     m.impl("bf16_head_gemm_nt", &lightops::bf16_head_gemm_nt_cuda);
 #endif
