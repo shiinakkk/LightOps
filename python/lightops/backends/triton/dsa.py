@@ -477,7 +477,12 @@ def dsa_indexer_topk_triton(
         out_slots = torch.empty((b_sz, topk), dtype=torch.int32, device=q_idx.device)
 
     if max_seq_len <= topk:
-        torch.ops._lightops_C.dsa_fill_all_slots(block_table, seq_lens, out_slots, page_size)
+        t_pos = torch.arange(topk, dtype=torch.int32, device=q_idx.device).unsqueeze(0)
+        valid = t_pos < seq_lens.to(torch.int32).unsqueeze(1)
+        page_idx = (t_pos // page_size).clamp(max=block_table.shape[1] - 1).long()
+        pages = torch.gather(block_table, 1, page_idx.expand(b_sz, -1))
+        slots = pages * page_size + (t_pos % page_size)
+        out_slots.copy_(torch.where(valid, slots.to(torch.int32), -1))
     else:
         torch.ops._lightops_C.dsa_radix_topk_to_slots(
             scores, block_table, seq_lens, out_slots, page_size
