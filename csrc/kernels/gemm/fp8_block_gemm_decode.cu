@@ -1,5 +1,6 @@
 #include "lightops/common.h"
 #include "lightops/fp8_utils.cuh"
+#include "lightops/gemm_dispatch.cuh"
 #include "lightops/warp_reduce.cuh"
 
 #include <cuda_bf16.h>
@@ -7,23 +8,10 @@
 
 namespace lightops {
 
-namespace {
-
 // Decode-specialized FP8 E4M3 1x128 / 128x128 block-scaled GEMM (NT layout: C = A @ B^T)
-//   A:   [M, K]       float8_e4m3fn (row-major, K % 128 == 0)
-//   A_s: [M, K/128]   float32       (1x128 per-token block scale)
-//   B:   [N, K]       float8_e4m3fn (row-major, N % 128 == 0, K % 128 == 0)
-//   B_s: [N/128, K/128] float32     (128x128 per-block weight scale)
-//   C:   [M, N]       bfloat16
-//
-// Thread mapping:
-//   - 4 warps/block (128 threads), each warp computes 4 output rows (16 rows/block).
-//   - Within each warp (32 lanes):
-//       lane_in_blk = lane & 7  (0..7): 8 lanes x 16 FP8 bytes (uint4) = 128 FP8 elements = 1 exact scale block!
-//       k_grp       = lane >> 3 (0..3): 4 consecutive 128-element K-blocks (512 K-elements) processed in parallel!
-//   - Exact FP32 block-scale multiplication per 128-element K-block (zero UE8M0 rounding loss).
-template <int M_TILE>
-__global__ void fp8_block_gemm_decode_kernel(
+// Unified kernel name: lightops::light_gemm<LightGemmKind::Fp8BlockDecode, M_TILE>
+template <LightGemmKind KIND, int M_TILE>
+__global__ void light_gemm(
     const __nv_fp8_e4m3* __restrict__ A,
     const float* __restrict__ A_s,
     const __nv_fp8_e4m3* __restrict__ B,
@@ -117,8 +105,6 @@ __global__ void fp8_block_gemm_decode_kernel(
     }
 }
 
-}  // namespace
-
 void fp8_block_gemm_decode_cuda(
     const torch::Tensor& a,
     const torch::Tensor& a_scale,
@@ -151,13 +137,13 @@ void fp8_block_gemm_decode_cuda(
 
     if (M == 1) {
         dim3 grid(grid_n, 1);
-        fp8_block_gemm_decode_kernel<1><<<grid, block, 0, stream>>>(a_ptr, as_ptr, b_ptr, bs_ptr, c_ptr, M, N, K);
+        light_gemm<LightGemmKind::Fp8BlockDecode, 1><<<grid, block, 0, stream>>>(a_ptr, as_ptr, b_ptr, bs_ptr, c_ptr, M, N, K);
     } else if (M <= 4) {
         dim3 grid(grid_n, 1);
-        fp8_block_gemm_decode_kernel<4><<<grid, block, 0, stream>>>(a_ptr, as_ptr, b_ptr, bs_ptr, c_ptr, M, N, K);
+        light_gemm<LightGemmKind::Fp8BlockDecode, 4><<<grid, block, 0, stream>>>(a_ptr, as_ptr, b_ptr, bs_ptr, c_ptr, M, N, K);
     } else {
         dim3 grid(grid_n, static_cast<unsigned int>((M + 7) / 8));
-        fp8_block_gemm_decode_kernel<8><<<grid, block, 0, stream>>>(a_ptr, as_ptr, b_ptr, bs_ptr, c_ptr, M, N, K);
+        light_gemm<LightGemmKind::Fp8BlockDecode, 8><<<grid, block, 0, stream>>>(a_ptr, as_ptr, b_ptr, bs_ptr, c_ptr, M, N, K);
     }
     LIGHTOPS_CUDA_CHECK(cudaGetLastError());
 }

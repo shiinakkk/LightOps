@@ -23,9 +23,10 @@ def tp_allreduce_ref(
     group: object | None = None,
     symm_buf: torch.Tensor | None = None,
     symm_group_name: str | None = None,
+    symm_hdl: object | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    del symm_buf, symm_group_name
+    del symm_buf, symm_group_name, symm_hdl
     if peer_buffers:
         acc = torch.zeros_like(tensor, dtype=torch.float32)
         for p in peer_buffers:

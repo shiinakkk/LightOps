@@ -310,6 +310,14 @@ void mtp_verify_greedy_cuda(
 );
 #endif
 #ifdef LIGHTOPS_HAS_comm
+void light_allreduce_cuda(
+    const std::vector<int64_t>& buf_ptrs,
+    const std::vector<int64_t>& sig_ptrs,
+    int64_t mcast_ptr,
+    int64_t rank,
+    int64_t world_size,
+    torch::Tensor& out
+);
 void p2p_allreduce_cuda(
     const torch::Tensor& p0,
     const torch::Tensor& p1,
@@ -392,6 +400,7 @@ TORCH_LIBRARY(_lightops_C, m) {
 #endif
 #ifdef LIGHTOPS_HAS_comm
     m.def("p2p_allreduce(Tensor p0, Tensor p1, Tensor? p2, Tensor? p3, Tensor? p4, Tensor? p5, Tensor? p6, Tensor? p7, Tensor(a!) out) -> ()");
+    m.def("light_allreduce(int[] buf_ptrs, int[] sig_ptrs, int mcast_ptr, int rank, int world_size, Tensor(a!) out) -> ()");
     m.def("ep_dispatch_scatter(Tensor x, Tensor token_ids, Tensor(a!) out) -> ()");
     m.def("ep_combine_reduce(Tensor expert_out, Tensor token_ids, Tensor weights, Tensor(a!) scratch_f32, Tensor(b!) out) -> ()");
 #endif
@@ -447,6 +456,7 @@ TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
 #endif
 #ifdef LIGHTOPS_HAS_comm
     m.impl("p2p_allreduce", &lightops::p2p_allreduce_cuda);
+    m.impl("light_allreduce", &lightops::light_allreduce_cuda);
     m.impl("ep_dispatch_scatter", &lightops::ep_dispatch_scatter_cuda);
     m.impl("ep_combine_reduce", &lightops::ep_combine_reduce_cuda);
 #endif

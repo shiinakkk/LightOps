@@ -3,8 +3,101 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cstdint>
 
 namespace lightops {
+
+struct SymmPtrTable {
+    uint64_t buf_ptrs[8];
+    uint64_t sig_ptrs[8];
+    uint64_t mcast_ptr;
+};
+
+__device__ __forceinline__ void symm_barrier_sys(
+    const SymmPtrTable& tbl,
+    int rank,
+    int world_size,
+    uint32_t slot_base
+) {
+    const int tid = threadIdx.x;
+    if (tid < world_size) {
+        uint32_t* remote_sig = reinterpret_cast<uint32_t*>(tbl.sig_ptrs[tid]) + slot_base + rank;
+        uint32_t* local_sig = reinterpret_cast<uint32_t*>(tbl.sig_ptrs[rank]) + slot_base + tid;
+        uint32_t dummy;
+        asm volatile(
+            "atom.release.sys.global.add.u32 %0, [%1], 1;"
+            : "=r"(dummy)
+            : "l"(remote_sig)
+            : "memory"
+        );
+        uint32_t got = 0u;
+        do {
+            asm volatile(
+                "atom.acquire.sys.global.cas.b32 %0, [%1], 1, 0;"
+                : "=r"(got)
+                : "l"(local_sig)
+                : "memory"
+            );
+        } while (got != 1u);
+    }
+    __syncthreads();
+}
+
+// ============================================================================
+// Native LightOps NVLink SymmMem / Blackwell NVLS Multicast 1-Shot AllReduce
+// Appears cleanly as `lightops::light_allreduce_kernel` in Perfetto / Nsight!
+// ============================================================================
+template <bool USE_MULTIMEM>
+__global__ void light_allreduce_kernel(
+    SymmPtrTable tbl,
+    __nv_bfloat16* __restrict__ out,
+    int64_t n_vec,
+    int rank,
+    int world_size
+) {
+    const uint32_t pre_slot = static_cast<uint32_t>(blockIdx.x * world_size);
+    const uint32_t post_slot = static_cast<uint32_t>((gridDim.x + blockIdx.x) * world_size);
+
+    // 1. Pre-barrier: wait for all peers to finish writing their symm_buf
+    symm_barrier_sys(tbl, rank, world_size, pre_slot);
+
+    // 2. Vectorized 16B (8x BF16) reduction
+    uint4* out_v = reinterpret_cast<uint4*>(out);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n_vec; idx += stride) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        if constexpr (USE_MULTIMEM) {
+            uint4 v;
+            const uint64_t addr = tbl.mcast_ptr + static_cast<uint64_t>(idx) * 16ull;
+            asm volatile(
+                "multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0, %1, %2, %3}, [%4];"
+                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                : "l"(addr)
+            );
+            out_v[idx] = v;
+            continue;
+        }
+#endif
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int p = 0; p < world_size; ++p) {
+            uint4 pv = reinterpret_cast<const uint4*>(tbl.buf_ptrs[p])[idx];
+            const __nv_bfloat16* bp = reinterpret_cast<const __nv_bfloat16*>(&pv);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                acc[k] += __bfloat162float(bp[k]);
+            }
+        }
+        uint4 ov;
+        __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(&ov);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) ob[k] = __float2bfloat16_rn(acc[k]);
+        out_v[idx] = ov;
+    }
+
+    // 3. Post-barrier: ensure all peers finished reading before symm_buf is reused
+    __syncthreads();
+    symm_barrier_sys(tbl, rank, world_size, post_slot);
+}
 
 namespace {
 
@@ -267,6 +360,47 @@ void ep_combine_reduce_cuda(
             scratch_f32.data_ptr<float>(),
             reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
             numel
+        );
+    }
+    LIGHTOPS_CUDA_CHECK(cudaGetLastError());
+}
+
+void light_allreduce_cuda(
+    const std::vector<int64_t>& buf_ptrs,
+    const std::vector<int64_t>& sig_ptrs,
+    int64_t mcast_ptr,
+    int64_t rank,
+    int64_t world_size,
+    torch::Tensor& out
+) {
+    LIGHTOPS_CHECK_INPUT(out);
+    TORCH_CHECK(out.scalar_type() == torch::kBFloat16, "light_allreduce_cuda requires bfloat16");
+    TORCH_CHECK(world_size >= 2 && world_size <= 8, "light_allreduce_cuda supports world_size in [2, 8]");
+    const int64_t numel = out.numel();
+    TORCH_CHECK((numel & 7) == 0, "light_allreduce_cuda requires numel % 8 == 0");
+    if (numel == 0) return;
+
+    SymmPtrTable tbl{};
+    for (int64_t i = 0; i < world_size; ++i) {
+        tbl.buf_ptrs[i] = static_cast<uint64_t>(buf_ptrs[i]);
+        tbl.sig_ptrs[i] = static_cast<uint64_t>(sig_ptrs[i]);
+    }
+    tbl.mcast_ptr = static_cast<uint64_t>(mcast_ptr);
+
+    const int64_t n_vec = numel >> 3;
+    constexpr int BLOCK = 128;
+    const int grid = static_cast<int>(std::min<int64_t>(32, std::max<int64_t>(1, (n_vec + BLOCK - 1) / BLOCK)));
+    auto stream = get_current_cuda_stream();
+
+    if (tbl.mcast_ptr != 0ull) {
+        light_allreduce_kernel<true><<<grid, BLOCK, 0, stream>>>(
+            tbl, reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+            n_vec, static_cast<int>(rank), static_cast<int>(world_size)
+        );
+    } else {
+        light_allreduce_kernel<false><<<grid, BLOCK, 0, stream>>>(
+            tbl, reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+            n_vec, static_cast<int>(rank), static_cast<int>(world_size)
         );
     }
     LIGHTOPS_CUDA_CHECK(cudaGetLastError());

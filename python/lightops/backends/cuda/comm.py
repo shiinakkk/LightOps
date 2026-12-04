@@ -24,8 +24,33 @@ def tp_allreduce_cuda(
     group: object | None = None,
     symm_buf: torch.Tensor | None = None,
     symm_group_name: str | None = None,
+    symm_hdl: object | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if (
+        symm_buf is not None
+        and symm_hdl is not None
+        and tensor.dtype == torch.bfloat16
+        and symm_buf.dtype == torch.bfloat16
+        and tensor.numel() <= symm_buf.numel()
+        and (tensor.numel() & 7) == 0
+    ):
+        import lightops._lightops_C  # noqa: F401
+
+        flat = symm_buf.view(-1)[: tensor.numel()]
+        if tensor.data_ptr() != flat.data_ptr() or not tensor.is_contiguous():
+            flat.copy_(tensor.reshape(-1))
+        res = out if (out is not None and out.is_contiguous() and out.data_ptr() != flat.data_ptr()) else torch.empty_like(tensor)
+        torch.ops._lightops_C.light_allreduce(
+            list(symm_hdl.buffer_ptrs),
+            list(symm_hdl.signal_pad_ptrs),
+            int(getattr(symm_hdl, "multicast_ptr", 0)),
+            int(symm_hdl.rank),
+            int(symm_hdl.world_size),
+            res,
+        )
+        return res
+
     if (
         symm_buf is not None
         and symm_group_name is not None

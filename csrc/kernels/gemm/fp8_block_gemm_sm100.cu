@@ -1,5 +1,6 @@
 #include "lightops/common.h"
 #include "lightops/fp8_utils.cuh"
+#include "lightops/gemm_dispatch.cuh"
 #include "lightops/warp_reduce.cuh"
 #include "lightops/blackwell/ptx_tcgen05.cuh"
 #include "lightops/blackwell/ptx_tma.cuh"
@@ -740,8 +741,10 @@ fp8_grouped_gemm_masked_swap_ab_kernel(
 //    - 8 lanes x 16 FP8 bytes (uint4) = 128 FP8 elems = 1 scale block; 4 k-grps/warp = 512 K/step
 //    - Reads UE8M0 scales directly from sfa_packed/sfb_packed (zero extra format, 100% CUDA Graph safe!)
 // ============================================================================
-template <bool USE_FP32_SCALE, uint32_t ROWS_PER_WARP>
-__global__ __launch_bounds__(128, 8) void fp8_grouped_gemm_masked_decode_kernel(
+}  // namespace
+
+template <LightGemmKind KIND, bool USE_FP32_SCALE, uint32_t ROWS_PER_WARP>
+__global__ __launch_bounds__(128, 8) void light_gemm(
     const __nv_fp8_e4m3* __restrict__ A,         // [G, M_max, K]
     const void* __restrict__ sfa_ptr,            // [K_sf, G*M_max] u32 OR [G, M_max, K/128] f32
     const __nv_fp8_e4m3* __restrict__ B,         // [G, N, K]
@@ -957,7 +960,8 @@ __global__ __launch_bounds__(128, 8) void fp8_grouped_gemm_masked_decode_kernel(
 //      folds topk_weights[m, k] into the FP32 block scale, does ONE warp_reduce_sum,
 //      adds shared_out[m, n], and writes directly to out (e.g. symm_buf)!
 // ============================================================================
-__global__ __launch_bounds__(128, 8) void moe_fp8_w2_combine_decode_kernel(
+template <LightGemmKind KIND>
+__global__ __launch_bounds__(128, 8) void light_gemm(
     const __nv_fp8_e4m3* __restrict__ A,         // [G, M_max, K]
     const float* __restrict__ A_s,               // [G, M_max, K/128]
     const __nv_fp8_e4m3* __restrict__ B,         // [G, N, K]
@@ -1050,6 +1054,8 @@ __global__ __launch_bounds__(128, 8) void moe_fp8_w2_combine_decode_kernel(
         out[static_cast<uint64_t>(m) * N + n_base + 1] = __float2bfloat16_rn(sum1);
     }
 }
+
+namespace {
 
 template <GemmMode MODE, uint32_t BN, uint32_t NUM_STAGES>
 void launch_sm100_gemm_impl(
@@ -1259,24 +1265,24 @@ void fp8_grouped_gemm_masked_sm100_cuda(
 
         if (is_f32) {
             if (use_r4) {
-                fp8_grouped_gemm_masked_decode_kernel<true, 4><<<grid_x, 128, 0, stream>>>(
+                light_gemm<LightGemmKind::Fp8GroupedMaskedDecode, true, 4><<<grid_x, 128, 0, stream>>>(
                     ap, sfa_packed.data_ptr(), bp, sfb_packed.data_ptr(),
                     masked_m.data_ptr<int32_t>(), cp, G, M_max, N, K
                 );
             } else {
-                fp8_grouped_gemm_masked_decode_kernel<true, 2><<<grid_x, 128, 0, stream>>>(
+                light_gemm<LightGemmKind::Fp8GroupedMaskedDecode, true, 2><<<grid_x, 128, 0, stream>>>(
                     ap, sfa_packed.data_ptr(), bp, sfb_packed.data_ptr(),
                     masked_m.data_ptr<int32_t>(), cp, G, M_max, N, K
                 );
             }
         } else {
             if (use_r4) {
-                fp8_grouped_gemm_masked_decode_kernel<false, 4><<<grid_x, 128, 0, stream>>>(
+                light_gemm<LightGemmKind::Fp8GroupedMaskedDecode, false, 4><<<grid_x, 128, 0, stream>>>(
                     ap, sfa_packed.data_ptr(), bp, sfb_packed.data_ptr(),
                     masked_m.data_ptr<int32_t>(), cp, G, M_max, N, K
                 );
             } else {
-                fp8_grouped_gemm_masked_decode_kernel<false, 2><<<grid_x, 128, 0, stream>>>(
+                light_gemm<LightGemmKind::Fp8GroupedMaskedDecode, false, 2><<<grid_x, 128, 0, stream>>>(
                     ap, sfa_packed.data_ptr(), bp, sfb_packed.data_ptr(),
                     masked_m.data_ptr<int32_t>(), cp, G, M_max, N, K
                 );
@@ -1353,7 +1359,7 @@ void moe_fp8_w2_combine_decode_cuda(
     }
 
     dim3 grid(static_cast<unsigned int>((N + 7u) / 8u), static_cast<unsigned int>(M));
-    moe_fp8_w2_combine_decode_kernel<<<grid, 128, 0, get_current_cuda_stream()>>>(
+    light_gemm<LightGemmKind::MoeFp8W2Combine><<<grid, 128, 0, get_current_cuda_stream()>>>(
         reinterpret_cast<const __nv_fp8_e4m3*>(a.data_ptr<at::Float8_e4m3fn>()),
         a_scale.data_ptr<float>(),
         reinterpret_cast<const __nv_fp8_e4m3*>(b.data_ptr<at::Float8_e4m3fn>()),

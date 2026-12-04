@@ -26,11 +26,12 @@ def tp_allreduce(
     group: object | None = None,
     symm_buf: torch.Tensor | None = None,
     symm_group_name: str | None = None,
+    symm_hdl: object | None = None,
     out: torch.Tensor | None = None,
     phase: str = "decode",
     backend: str | None = None,
 ) -> torch.Tensor:
-    """Low-latency TP AllReduce (NVLink SymmMem / P2P one-shot CUDA kernel or NCCL fallback)."""
+    """Low-latency TP AllReduce (native LightOps NVLink/NVLS multimem or NCCL fallback)."""
     return dispatch(
         "tp_allreduce",
         tensor,
@@ -38,6 +39,7 @@ def tp_allreduce(
         group=group,
         symm_buf=symm_buf,
         symm_group_name=symm_group_name,
+        symm_hdl=symm_hdl,
         out=out,
         phase=phase,
         dtype=_DTYPE_TAG.get(tensor.dtype, "bf16"),
