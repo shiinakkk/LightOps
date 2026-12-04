@@ -28,12 +28,14 @@ except ImportError:
 if _HAS_TRITON:
 
     @triton.jit
-    def _dsa_sparse_mla_splitk_tc_kernel(
+    def lightops_dsa_sparse_mla_decode_kernel(
         q_ptr,           # [B, H, 512] bf16
         kv_ptr,          # [num_slots, 512] bf16
         topk_ptr,        # [B, topk] int32 (-1 = masked)
         o_part_ptr,      # [B, H, NUM_SPLITS, 512] fp32
         lse_part_ptr,    # [B, H, NUM_SPLITS] fp32
+        arrive_ptr,      # [>= B] int32 (self-resetting arrival counter, zero-init)
+        out_ptr,         # [B, H, 512] bf16
         B,
         topk,
         sm_scale,
@@ -64,69 +66,93 @@ if _HAS_TRITON:
             j_idx = j0 + offs_kv
             j_in = j_idx < end_j
             slots = tl.load(topk_ptr + pid_b * topk + j_idx, mask=j_in, other=-1)
-            valid = j_in & (slots >= 0)
-            safe_slots = tl.where(valid, slots, 0)
+            if tl.max(slots, axis=0) >= 0:
+                valid = j_in & (slots >= 0)
+                safe_slots = tl.where(valid, slots, 0)
 
-            # Gather K[BKV, 512] ONCE for all 16 heads!
-            k_tile = tl.load(
-                kv_ptr + safe_slots[:, None].to(tl.int64) * D + offs_d[None, :],
-                mask=valid[:, None],
-                other=0.0,
-            )  # [BKV, 512] bf16
+                k_tile = tl.load(
+                    kv_ptr + safe_slots[:, None].to(tl.int64) * D + offs_d[None, :],
+                    mask=valid[:, None],
+                    other=0.0,
+                )  # [BKV, 512] bf16
 
-            # Tensor Core QK^T: [16, 512] @ [512, BKV] -> [16, BKV] fp32
-            scores = tl.dot(q, tl.trans(k_tile), out_dtype=tl.float32) * sm_scale
-            scores = tl.where(valid[None, :], scores, -1e38)
+                scores = tl.dot(q, tl.trans(k_tile), out_dtype=tl.float32) * sm_scale
+                scores = tl.where(valid[None, :], scores, -1e38)
 
-            # Online softmax update across BKV
-            m_ij = tl.max(scores, axis=1)
-            m_new = tl.maximum(m_i, m_ij)
-            alpha = tl.where(l_i > 0.0, tl.exp(m_i - m_new), 0.0)
-            p = tl.where(valid[None, :], tl.exp(scores - m_new[:, None]), 0.0)
+                m_ij = tl.max(scores, axis=1)
+                m_new = tl.maximum(m_i, m_ij)
+                alpha = tl.where(l_i > 0.0, tl.exp(m_i - m_new), 0.0)
+                p = tl.where(valid[None, :], tl.exp(scores - m_new[:, None]), 0.0)
 
-            l_i = l_i * alpha + tl.sum(p, axis=1)
-            acc = acc * alpha[:, None]
-            # Tensor Core PV: [16, BKV] @ [BKV, 512] -> [16, 512] fp32
-            acc += tl.dot(p.to(tl.bfloat16), k_tile, out_dtype=tl.float32)
-            m_i = m_new
-
-        # Store normalized partial output and LSE for Stage 2 reduction
-        has_valid = l_i > 0.0
-        inv_l = tl.where(has_valid, 1.0 / tl.where(has_valid, l_i, 1.0), 0.0)
-        o_norm = acc * inv_l[:, None]
-        lse = tl.where(has_valid, m_i + tl.log(tl.where(has_valid, l_i, 1.0)), -1e38)
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc = acc * alpha[:, None]
+                acc += tl.dot(p.to(tl.bfloat16), k_tile, out_dtype=tl.float32)
+                m_i = m_new
 
         bh = pid_b * H + offs_h
-        tl.store(o_part_ptr + (bh[:, None] * NUM_SPLITS + pid_s) * D + offs_d[None, :], o_norm)
-        tl.store(lse_part_ptr + bh * NUM_SPLITS + pid_s, lse)
+        if tl.max(l_i, axis=0) > 0.0:
+            has_valid = l_i > 0.0
+            inv_l = tl.where(has_valid, 1.0 / tl.where(has_valid, l_i, 1.0), 0.0)
+            o_norm = acc * inv_l[:, None]
+            lse = tl.where(has_valid, m_i + tl.log(tl.where(has_valid, l_i, 1.0)), -1e38)
+            tl.store(
+                o_part_ptr + (bh[:, None] * NUM_SPLITS + pid_s) * D + offs_d[None, :],
+                o_norm,
+                cache_modifier=".cg",
+            )
+            tl.store(
+                lse_part_ptr + bh * NUM_SPLITS + pid_s,
+                lse,
+                cache_modifier=".cg",
+            )
+        else:
+            tl.store(
+                lse_part_ptr + bh * NUM_SPLITS + pid_s,
+                tl.full((H,), -1e38, dtype=tl.float32),
+                cache_modifier=".cg",
+            )
 
-    @triton.jit
-    def _dsa_sparse_mla_reduce_triton_kernel(
-        o_part_ptr,    # [B, H, NUM_SPLITS, D] fp32
-        lse_part_ptr,  # [B, H, NUM_SPLITS] fp32
-        out_ptr,       # [B, H, D] bf16
-        H,
-        D: tl.constexpr,
-        NUM_SPLITS: tl.constexpr,
-    ):
-        pid_h = tl.program_id(0)
-        pid_b = tl.program_id(1)
-        bh = pid_b * H + pid_h
+        # Single-kernel atomic-arrival reduction: last split CTA reduces all 16 heads simultaneously
+        # across valid splits (skipping empty splits where lse <= -1e30) & self-resets!
+        # Use cache_modifier=".cg" (L2 coherent, bypass non-coherent L1) for cross-CTA workspace reuse.
+        prev = tl.atomic_add(arrive_ptr + pid_b, 1, sem="acq_rel", scope="gpu")
+        if prev == NUM_SPLITS - 1:
+            tl.store(arrive_ptr + pid_b, 0, cache_modifier=".cg")
+            offs_s = tl.arange(0, NUM_SPLITS)
+            lse_mat = tl.load(
+                lse_part_ptr + bh[:, None] * NUM_SPLITS + offs_s[None, :],
+                cache_modifier=".cg",
+            )  # [H, NUM_SPLITS]
+            max_lse = tl.max(lse_mat, axis=1)  # [H]
+            w_mat = tl.where(lse_mat > -1e30, tl.exp(lse_mat - max_lse[:, None]), 0.0)
+            sum_w = tl.sum(w_mat, axis=1)
+            inv_sum_w = tl.where(sum_w > 0.0, 1.0 / tl.where(sum_w > 0.0, sum_w, 1.0), 0.0)
 
-        offs_s = tl.arange(0, NUM_SPLITS)
-        offs_d = tl.arange(0, D)
+            out_acc = tl.zeros((H, D), dtype=tl.float32)
+            for s_i in range(0, NUM_SPLITS):
+                lse_s = tl.load(
+                    lse_part_ptr + bh * NUM_SPLITS + s_i,
+                    cache_modifier=".cg",
+                )  # [H]
+                if tl.max(lse_s, axis=0) > -1e30:
+                    w_s = tl.where(lse_s > -1e30, tl.exp(lse_s - max_lse), 0.0) * inv_sum_w
+                    o_s = tl.load(
+                        o_part_ptr + (bh[:, None] * NUM_SPLITS + s_i) * D + offs_d[None, :],
+                        cache_modifier=".cg",
+                    )
+                    out_acc += o_s * w_s[:, None]
+            tl.store(out_ptr + bh[:, None] * D + offs_d[None, :], out_acc.to(tl.bfloat16))
 
-        lse = tl.load(lse_part_ptr + bh * NUM_SPLITS + offs_s)  # [NUM_SPLITS]
-        max_lse = tl.max(lse, axis=0)
-        w = tl.where(lse > -1e30, tl.exp(lse - max_lse), 0.0)
-        sum_w = tl.sum(w, axis=0)
-        w = tl.where(sum_w > 0.0, w / tl.where(sum_w > 0.0, sum_w, 1.0), 0.0)
 
-        o_part = tl.load(
-            o_part_ptr + (bh * NUM_SPLITS + offs_s[:, None]) * D + offs_d[None, :]
-        )  # [NUM_SPLITS, D]
-        out = tl.sum(o_part * w[:, None], axis=0)
-        tl.store(out_ptr + bh * D + offs_d, out.to(tl.bfloat16))
+_DSA_ARRIVE_CNT_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_dsa_arrive_cnt(device: torch.device, min_size: int) -> torch.Tensor:
+    buf = _DSA_ARRIVE_CNT_CACHE.get(device)
+    if buf is None or buf.numel() < min_size:
+        buf = torch.zeros(max(256, min_size), dtype=torch.int32, device=device)
+        _DSA_ARRIVE_CNT_CACHE[device] = buf
+    return buf
 
 
 @register_kernel(
@@ -160,12 +186,12 @@ def dsa_sparse_mla_decode_triton(
     if b_sz == 0:
         return out
 
-    # Adaptive power-of-2 Split-K to saturate all 148 B300 SMs across B=1..48!
+    # Adaptive power-of-2 Split-K to saturate B300 SMs across B=1..48 (single-kernel atomic-arrival reduce!)
     if b_sz <= 2:
-        num_splits = 64
-        bkv = 32
+        num_splits = 8
+        bkv = 64
     elif b_sz <= 8:
-        num_splits = 16
+        num_splits = 8
         bkv = 64
     else:
         num_splits = 4
@@ -178,13 +204,16 @@ def dsa_sparse_mla_decode_triton(
         o_partial = torch.empty((b_sz, h, num_splits, d), dtype=torch.float32, device=q_absorbed.device)
         lse_partial = torch.empty((b_sz, h, num_splits), dtype=torch.float32, device=q_absorbed.device)
 
+    arrive_cnt = _get_dsa_arrive_cnt(q_absorbed.device, b_sz)
     kv_flat = kv_cache.reshape(-1, d)
-    _dsa_sparse_mla_splitk_tc_kernel[(num_splits, b_sz)](
+    lightops_dsa_sparse_mla_decode_kernel[(num_splits, b_sz)](
         q_absorbed,
         kv_flat,
         topk_indices,
         o_partial,
         lse_partial,
+        arrive_cnt,
+        out,
         b_sz,
         topk,
         float(sm_scale),
@@ -194,16 +223,6 @@ def dsa_sparse_mla_decode_triton(
         NUM_SPLITS=num_splits,
         num_warps=4,
         num_stages=2,
-    )
-
-    _dsa_sparse_mla_reduce_triton_kernel[(h, b_sz)](
-        o_partial,
-        lse_partial,
-        out,
-        h,
-        D=d,
-        NUM_SPLITS=num_splits,
-        num_warps=4,
     )
     return out
 
@@ -338,7 +357,7 @@ def dsa_sparse_mla_prefill_triton(
 if _HAS_TRITON:
 
     @triton.jit
-    def _dsa_indexer_mqa_logits_tc_kernel(
+    def lightops_dsa_indexer_mqa_logits_kernel(
         q_ptr,           # [B, H, D] bf16
         k_cache_ptr,     # [num_pages, PAGE_SIZE, D] bf16
         w_ptr,           # [B, H] fp32/bf16
@@ -451,7 +470,7 @@ def dsa_indexer_topk_triton(
         h_pad = max(16, triton.next_power_of_2(h_idx))
         pages_per_cta = 4 if (b_sz * max_pages >= 256) else 1
         grid_pg = triton.cdiv(max_pages, pages_per_cta)
-        _dsa_indexer_mqa_logits_tc_kernel[(grid_pg, b_sz)](
+        lightops_dsa_indexer_mqa_logits_kernel[(grid_pg, b_sz)](
             q_idx,
             k_cache,
             weights,
