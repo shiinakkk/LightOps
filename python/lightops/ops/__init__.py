@@ -30,8 +30,9 @@ from lightops.ops.kda import (
     kda_replayssm_verify,
 )
 from lightops.ops.memory import hicache_dma_transfer
-from lightops.ops.moe import moe_topk_route
+from lightops.ops.moe import moe_masked_combine, moe_masked_scatter_fp8, moe_topk_route
 from lightops.ops.norm_residual import (
+    fp8_dynamic_quant,
     mhc4_post_expand,
     mhc4_pre_norm_fp8_quant,
     rms_norm,
@@ -54,6 +55,7 @@ __all__ = [
     "ep_dispatch",
     "find_fused_op",
     "fp8_block_gemm",
+    "fp8_dynamic_quant",
     "fp8_grouped_gemm_contiguous",
     "fp8_grouped_gemm_masked",
     "get_fusion_rule",
@@ -67,6 +69,8 @@ __all__ = [
     "list_isa",
     "mhc4_post_expand",
     "mhc4_pre_norm_fp8_quant",
+    "moe_masked_combine",
+    "moe_masked_scatter_fp8",
     "moe_topk_route",
     "mtp_verify_accept",
     "register_fusion_rule",

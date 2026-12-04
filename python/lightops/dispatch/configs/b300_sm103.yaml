@@ -8,7 +8,20 @@ ops:
     default: reference
 
   bf16_gemm:
-    default: reference
+    default: cuda
+    fallback: reference
+
+  fp8_dynamic_quant:
+    default: cuda
+    fallback: reference
+
+  moe_masked_scatter_fp8:
+    default: cuda
+    fallback: reference
+
+  moe_masked_combine:
+    default: cuda
+    fallback: reference
 
   kda_chunk_prefill:
     prefill: triton
@@ -68,12 +81,12 @@ ops:
     fallback: reference
 
   rms_norm:
-    default: triton
-    fallback: cuda
+    default: cuda
+    fallback: triton
 
   indexer_rope_write_paged_kv:
-    default: triton
-    fallback: cuda
+    default: cuda
+    fallback: triton
 
   tp_allreduce:
     default: cuda

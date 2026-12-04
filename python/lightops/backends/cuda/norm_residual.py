@@ -17,10 +17,23 @@ from lightops.dispatch.registry import register_kernel
 )
 def silu_and_mul_fp8_quant_cuda(
     gate_up: torch.Tensor,
+    masked_m: torch.Tensor | None = None,
     out_fp8: torch.Tensor | None = None,
     out_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     import lightops._lightops_C  # noqa: F401
+
+    if masked_m is not None and gate_up.ndim == 3:
+        g, m_max, two_d = gate_up.shape
+        d = two_d // 2
+        if out_fp8 is None:
+            out_fp8 = torch.empty((g, m_max, d), dtype=torch.float8_e4m3fn, device=gate_up.device)
+        if out_scale is None:
+            out_scale = torch.empty((g, m_max, d // 128), dtype=torch.float32, device=gate_up.device)
+        torch.ops._lightops_C.silu_and_mul_fp8_quant_masked(
+            gate_up.contiguous(), masked_m.contiguous(), out_fp8, out_scale
+        )
+        return out_fp8, out_scale
 
     m, two_d = gate_up.shape
     d = two_d // 2
@@ -29,6 +42,33 @@ def silu_and_mul_fp8_quant_cuda(
     if out_scale is None:
         out_scale = torch.empty((m, d // 128), dtype=torch.float32, device=gate_up.device)
     torch.ops._lightops_C.silu_and_mul_fp8_quant(gate_up, out_fp8, out_scale)
+    return out_fp8, out_scale
+
+
+@register_kernel(
+    op="fp8_dynamic_quant",
+    backend="cuda",
+    arches=("sm103", "sm100", "sm90"),
+    dtypes=("bf16",),
+    phases=("prefill", "decode", "verify"),
+    priority=95,
+    graph_safe=True,
+    source="LightOps native CUDA 1x128 FP8 dynamic quant (csrc/kernels/norm_residual/silu_and_mul_fp8_quant.cu)",
+)
+def fp8_dynamic_quant_cuda(
+    x: torch.Tensor,
+    out_fp8: torch.Tensor | None = None,
+    out_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    import lightops._lightops_C  # noqa: F401
+
+    x_c = x.contiguous()
+    d = x_c.shape[-1]
+    if out_fp8 is None:
+        out_fp8 = torch.empty(x_c.shape, dtype=torch.float8_e4m3fn, device=x_c.device)
+    if out_scale is None:
+        out_scale = torch.empty((*x_c.shape[:-1], d // 128), dtype=torch.float32, device=x_c.device)
+    torch.ops._lightops_C.fp8_dynamic_quant(x_c, out_fp8, out_scale)
     return out_fp8, out_scale
 
 

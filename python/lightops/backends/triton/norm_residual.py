@@ -133,28 +133,35 @@ def rms_norm_triton(
 )
 def silu_and_mul_fp8_quant_triton(
     gate_up: torch.Tensor,
+    masked_m: torch.Tensor | None = None,
     out_fp8: torch.Tensor | None = None,
     out_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    m, two_d = gate_up.shape
+    del masked_m
+    orig_prefix = gate_up.shape[:-1]
+    two_d = gate_up.shape[-1]
     d = two_d // 2
+    m = gate_up.numel() // two_d
     num_groups = d // 128
 
+    gu_2d = gate_up.reshape(m, two_d)
     if out_fp8 is None:
-        out_fp8 = torch.empty((m, d), dtype=torch.float8_e4m3fn, device=gate_up.device)
+        out_fp8 = torch.empty((*orig_prefix, d), dtype=torch.float8_e4m3fn, device=gate_up.device)
     if out_scale is None:
-        out_scale = torch.empty((m, num_groups), dtype=torch.float32, device=gate_up.device)
+        out_scale = torch.empty((*orig_prefix, num_groups), dtype=torch.float32, device=gate_up.device)
     if m == 0:
         return out_fp8, out_scale
 
+    of_2d = out_fp8.view(m, d)
+    os_2d = out_scale.view(m, num_groups)
     grid = (m, num_groups)
     _silu_and_mul_fp8_quant_kernel[grid](
-        gate_up,
-        out_fp8,
-        out_scale,
-        gate_up.stride(0),
-        out_fp8.stride(0),
-        out_scale.stride(0),
+        gu_2d,
+        of_2d,
+        os_2d,
+        gu_2d.stride(0),
+        of_2d.stride(0),
+        os_2d.stride(0),
         D=d,
     )
     return out_fp8, out_scale

@@ -21,8 +21,11 @@ def tp_allreduce_ref(
     *,
     peer_buffers: list[torch.Tensor] | None = None,
     group: object | None = None,
+    symm_buf: torch.Tensor | None = None,
+    symm_group_name: str | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    del symm_buf, symm_group_name
     if peer_buffers:
         acc = torch.zeros_like(tensor, dtype=torch.float32)
         for p in peer_buffers:

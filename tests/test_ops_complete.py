@@ -284,3 +284,65 @@ def test_hicache_dma_transfer_all_backends(device: torch.device) -> None:
             lightops.ops.hicache_dma_transfer(src, host_dst, src_ids, dst_ids, backend=backend)
             torch.cuda.synchronize()
             torch.testing.assert_close(host_dst[dst_ids.cpu()], src[src_ids].cpu())
+
+
+def test_fp8_dynamic_quant(device: torch.device) -> None:
+    torch.manual_seed(0)
+    x = torch.randn(4, 256, device=device, dtype=torch.bfloat16)
+    ref_q, ref_s = lightops.ops.fp8_dynamic_quant(x, backend="reference")
+    for backend in available_backends_for("fp8_dynamic_quant"):
+        q, s = lightops.ops.fp8_dynamic_quant(x, backend=backend)
+        torch.testing.assert_close(q.float(), ref_q.float(), atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(s, ref_s, atol=1e-5, rtol=1e-5)
+
+
+def test_silu_and_mul_fp8_quant_masked(device: torch.device) -> None:
+    torch.manual_seed(1)
+    gu = torch.randn(8, 16, 512, device=device, dtype=torch.bfloat16)
+    masked_m = torch.tensor([1, 0, 2, 0, 1, 0, 0, 1], dtype=torch.int32, device=device)
+    ref_q, ref_s = lightops.ops.silu_and_mul_fp8_quant(gu, masked_m=masked_m, backend="reference")
+    for backend in available_backends_for("silu_and_mul_fp8_quant"):
+        q, s = lightops.ops.silu_and_mul_fp8_quant(gu, masked_m=masked_m, backend=backend)
+        for g in range(8):
+            cnt = int(masked_m[g].item())
+            if cnt > 0:
+                torch.testing.assert_close(q[g, :cnt].float(), ref_q[g, :cnt].float(), atol=1e-2, rtol=1e-2)
+                torch.testing.assert_close(s[g, :cnt], ref_s[g, :cnt], atol=1e-5, rtol=1e-5)
+
+
+def test_moe_masked_scatter_and_combine(device: torch.device) -> None:
+    torch.manual_seed(2)
+    x = torch.randn(2, 256, device=device, dtype=torch.bfloat16)
+    x_fp8, x_sc = lightops.ops.fp8_dynamic_quant(x, backend="reference")
+    topk_ids = torch.tensor([[1, 3, 5, 7], [0, 3, 4, 6]], dtype=torch.int32, device=device)
+    topk_w = torch.softmax(torch.randn(2, 4, device=device, dtype=torch.float32), dim=-1)
+    shared = torch.randn(2, 256, device=device, dtype=torch.bfloat16)
+
+    for backend in available_backends_for("moe_masked_scatter_fp8"):
+        a_fp8, a_sc, masked_m, slot_pos = lightops.ops.moe_masked_scatter_fp8(
+            x_fp8, x_sc, topk_ids, 8, 16, backend=backend
+        )
+        assert int(masked_m.sum().item()) == 8
+        for m in range(2):
+            for k in range(4):
+                e = int(topk_ids[m, k].item())
+                s = int(slot_pos[m, k].item())
+                assert torch.equal(a_fp8[e, s], x_fp8[m])
+                assert torch.equal(a_sc[e, s], x_sc[m])
+
+    w2_out = torch.randn(8, 16, 256, device=device, dtype=torch.bfloat16)
+    ref_comb = lightops.ops.moe_masked_combine(w2_out, topk_ids, topk_w, slot_pos, shared_out=shared, backend="reference")
+    for backend in available_backends_for("moe_masked_combine"):
+        out = lightops.ops.moe_masked_combine(w2_out, topk_ids, topk_w, slot_pos, shared_out=shared, backend=backend)
+        torch.testing.assert_close(out, ref_comb, atol=2e-2, rtol=2e-2)
+
+
+def test_bf16_gemm(device: torch.device) -> None:
+    torch.manual_seed(3)
+    for m, n, k in [(1, 64, 128), (1, 320, 256), (4, 512, 256)]:
+        a = torch.randn(m, k, device=device, dtype=torch.bfloat16) * 0.1
+        b = torch.randn(n, k, device=device, dtype=torch.bfloat16) * 0.1
+        ref = lightops.ops.bf16_gemm(a, b, backend="reference")
+        for backend in available_backends_for("bf16_gemm"):
+            out = lightops.ops.bf16_gemm(a, b, backend=backend)
+            torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)

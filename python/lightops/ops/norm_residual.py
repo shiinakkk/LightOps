@@ -73,21 +73,45 @@ _DTYPE_TAG = {
 def silu_and_mul_fp8_quant(
     gate_up: torch.Tensor,
     *,
+    masked_m: torch.Tensor | None = None,
     out_fp8: torch.Tensor | None = None,
     out_scale: torch.Tensor | None = None,
     phase: str = "decode",
     backend: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused SwiGLU (SiLU(gate) * up) + 1x128 dynamic FP8 E4M3 quantization."""
-    validate_tensor(gate_up, _GATE_UP_SPEC)
+    """Fused SwiGLU (SiLU(gate) * up) + 1x128 dynamic FP8 E4M3 quantization (2D or masked 3D)."""
+    if masked_m is None:
+        validate_tensor(gate_up, _GATE_UP_SPEC)
     return dispatch(
         "silu_and_mul_fp8_quant",
         gate_up,
+        masked_m=masked_m,
         out_fp8=out_fp8,
         out_scale=out_scale,
         phase=phase,
         dtype=_DTYPE_TAG.get(gate_up.dtype, "any"),
-        num_tokens=gate_up.shape[0],
+        num_tokens=gate_up.shape[0] if masked_m is None else gate_up.shape[0] * gate_up.shape[1],
+        backend=backend,
+    )
+
+
+def fp8_dynamic_quant(
+    x: torch.Tensor,
+    *,
+    out_fp8: torch.Tensor | None = None,
+    out_scale: torch.Tensor | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dynamic per-token 1x128 FP8 E4M3 quantization."""
+    return dispatch(
+        "fp8_dynamic_quant",
+        x,
+        out_fp8=out_fp8,
+        out_scale=out_scale,
+        phase=phase,
+        dtype=_DTYPE_TAG.get(x.dtype, "bf16"),
+        num_tokens=x.shape[0] if x.ndim >= 2 else 1,
         backend=backend,
     )
 

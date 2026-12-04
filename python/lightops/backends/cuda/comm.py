@@ -22,8 +22,26 @@ def tp_allreduce_cuda(
     *,
     peer_buffers: list[torch.Tensor] | None = None,
     group: object | None = None,
+    symm_buf: torch.Tensor | None = None,
+    symm_group_name: str | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if (
+        symm_buf is not None
+        and symm_group_name is not None
+        and tensor.dtype == symm_buf.dtype
+        and tensor.numel() <= symm_buf.numel()
+        and hasattr(torch.ops, "symm_mem")
+        and hasattr(torch.ops.symm_mem, "one_shot_all_reduce")
+    ):
+        flat = symm_buf.view(-1)[: tensor.numel()]
+        flat.copy_(tensor.reshape(-1))
+        res = torch.ops.symm_mem.one_shot_all_reduce(flat, "sum", symm_group_name).view_as(tensor)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
     if peer_buffers is not None and len(peer_buffers) >= 2 and len(peer_buffers) <= 8:
         import lightops._lightops_C  # noqa: F401
 

@@ -21,28 +21,26 @@ FP8_BLOCK_SIZE = 128
 )
 def silu_and_mul_fp8_quant_ref(
     gate_up: torch.Tensor,
+    masked_m: torch.Tensor | None = None,
     out_fp8: torch.Tensor | None = None,
     out_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Golden reference for fused SwiGLU + 1x128 block-wise FP8 E4M3 quantization.
-
-    Args:
-        gate_up: [M, 2 * D] in bf16/fp16/fp32 (D divisible by 128).
-    Returns:
-        (out_fp8 [M, D] float8_e4m3fn, out_scale [M, D // 128] float32).
-    """
-    m, two_d = gate_up.shape
+    """Golden reference for fused SwiGLU + 1x128 block-wise FP8 E4M3 quantization."""
+    del masked_m
+    orig_prefix = gate_up.shape[:-1]
+    two_d = gate_up.shape[-1]
     d = two_d // 2
     if two_d != 2 * d or d % FP8_BLOCK_SIZE != 0:
-        raise ValueError(f"Expected gate_up shape [M, 2*D] with D % 128 == 0, got {gate_up.shape}")
+        raise ValueError(f"Expected gate_up shape [..., 2*D] with D % 128 == 0, got {gate_up.shape}")
+    m = gate_up.numel() // two_d
 
-    gate, up = gate_up.float().chunk(2, dim=-1)
+    gate, up = gate_up.reshape(m, two_d).float().chunk(2, dim=-1)
     y = F.silu(gate) * up
     y_grouped = y.view(m, d // FP8_BLOCK_SIZE, FP8_BLOCK_SIZE)
     amax = y_grouped.abs().amax(dim=-1).clamp(min=1e-12)
-    scale = amax / FP8_E4M3_MAX
-    q = (y_grouped / scale.unsqueeze(-1)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
-    q_fp8 = q.view(m, d).to(torch.float8_e4m3fn)
+    scale = (amax / FP8_E4M3_MAX).view(*orig_prefix, d // FP8_BLOCK_SIZE)
+    q = (y_grouped / (amax / FP8_E4M3_MAX).unsqueeze(-1)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
+    q_fp8 = q.view(*orig_prefix, d).to(torch.float8_e4m3fn)
 
     if out_fp8 is not None:
         out_fp8.copy_(q_fp8)
@@ -51,6 +49,37 @@ def silu_and_mul_fp8_quant_ref(
         out_scale.copy_(scale)
         scale = out_scale
     return q_fp8, scale
+
+
+@register_kernel(
+    op="fp8_dynamic_quant",
+    backend="reference",
+    arches=("any",),
+    dtypes=("any",),
+    phases=("prefill", "decode", "verify"),
+    priority=1,
+    graph_safe=True,
+    source="LightOps pure PyTorch 1x128 FP8 dynamic quantization reference",
+)
+def fp8_dynamic_quant_ref(
+    x: torch.Tensor,
+    out_fp8: torch.Tensor | None = None,
+    out_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    orig_prefix = x.shape[:-1]
+    d = x.shape[-1]
+    m = x.numel() // d
+    x_g = x.reshape(m, d // FP8_BLOCK_SIZE, FP8_BLOCK_SIZE).float()
+    amax = x_g.abs().amax(dim=-1).clamp(min=1e-12)
+    sc = (amax / FP8_E4M3_MAX).view(*orig_prefix, d // FP8_BLOCK_SIZE)
+    q = (x_g / (amax / FP8_E4M3_MAX).unsqueeze(-1)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).view(*orig_prefix, d).to(torch.float8_e4m3fn)
+    if out_fp8 is not None:
+        out_fp8.copy_(q)
+        q = out_fp8
+    if out_scale is not None:
+        out_scale.copy_(sc)
+        sc = out_scale
+    return q, sc
 
 
 @register_kernel(

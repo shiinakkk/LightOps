@@ -17,6 +17,12 @@ register_isa(
     OpISASpec(name="moe_unpermute", domain="moe", supported_dtypes=("bf16",))
 )
 register_isa(
+    OpISASpec(name="moe_masked_scatter_fp8", domain="moe", supported_dtypes=("fp8_e4m3",))
+)
+register_isa(
+    OpISASpec(name="moe_masked_combine", domain="moe", supported_dtypes=("bf16",))
+)
+register_isa(
     OpISASpec(
         name="mega_fp8_moe_ep",
         domain="moe",
@@ -59,5 +65,65 @@ def moe_topk_route(
         phase=phase,
         dtype=dtype_tag,
         num_tokens=router_logits.shape[0],
+        backend=backend,
+    )
+
+
+def moe_masked_scatter_fp8(
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    m_max: int,
+    *,
+    out_fp8: torch.Tensor | None = None,
+    out_scale: torch.Tensor | None = None,
+    masked_m: torch.Tensor | None = None,
+    slot_pos: torch.Tensor | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Zero-memset-free FP8 scatter into [G, M_max, H] expert buffer (CUDA Graph safe)."""
+    return dispatch(
+        "moe_masked_scatter_fp8",
+        x_fp8,
+        x_scale,
+        topk_ids,
+        num_experts,
+        m_max,
+        out_fp8=out_fp8,
+        out_scale=out_scale,
+        masked_m=masked_m,
+        slot_pos=slot_pos,
+        phase=phase,
+        dtype="fp8_e4m3",
+        num_tokens=x_fp8.shape[0],
+        backend=backend,
+    )
+
+
+def moe_masked_combine(
+    w2_out: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    slot_pos: torch.Tensor,
+    *,
+    shared_out: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> torch.Tensor:
+    """Fused weighted gather from [G, M_max, H] + optional shared expert residual add."""
+    return dispatch(
+        "moe_masked_combine",
+        w2_out,
+        topk_ids,
+        topk_weights,
+        slot_pos,
+        shared_out=shared_out,
+        out=out,
+        phase=phase,
+        dtype="bf16",
+        num_tokens=topk_ids.shape[0],
         backend=backend,
     )

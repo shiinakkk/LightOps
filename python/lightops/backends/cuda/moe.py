@@ -37,3 +37,76 @@ def moe_topk_route_cuda(
         router_logits, bias, topk_weights, topk_ids, int(topk), float(routed_scaling_factor), bool(renormalize)
     )
     return topk_weights, topk_ids
+
+
+@register_kernel(
+    op="moe_masked_scatter_fp8",
+    backend="cuda",
+    arches=("sm103", "sm100", "sm90"),
+    dtypes=("fp8_e4m3",),
+    phases=("prefill", "decode", "verify"),
+    priority=95,
+    graph_safe=True,
+    source="LightOps native CUDA zero-memset-free MoE masked FP8 scatter (csrc/kernels/moe/moe_masked_ops.cu)",
+)
+def moe_masked_scatter_fp8_cuda(
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    m_max: int,
+    *,
+    out_fp8: torch.Tensor | None = None,
+    out_scale: torch.Tensor | None = None,
+    masked_m: torch.Tensor | None = None,
+    slot_pos: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    import lightops._lightops_C  # noqa: F401
+
+    m, h = x_fp8.shape
+    k_top = topk_ids.shape[1]
+    dev = x_fp8.device
+    o_fp8 = out_fp8 if out_fp8 is not None else torch.empty((num_experts, m_max, h), dtype=torch.float8_e4m3fn, device=dev)
+    o_sc = out_scale if out_scale is not None else torch.empty((num_experts, m_max, x_scale.shape[1]), dtype=torch.float32, device=dev)
+    mm = masked_m if masked_m is not None else torch.empty((num_experts,), dtype=torch.int32, device=dev)
+    sp = slot_pos if slot_pos is not None else torch.empty((m, k_top), dtype=torch.int32, device=dev)
+    torch.ops._lightops_C.moe_masked_scatter_fp8(
+        x_fp8.contiguous(), x_scale.contiguous(), topk_ids.to(torch.int32).contiguous(),
+        o_fp8, o_sc, mm, sp
+    )
+    return o_fp8, o_sc, mm, sp
+
+
+@register_kernel(
+    op="moe_masked_combine",
+    backend="cuda",
+    arches=("sm103", "sm100", "sm90"),
+    dtypes=("bf16",),
+    phases=("prefill", "decode", "verify"),
+    priority=95,
+    graph_safe=True,
+    source="LightOps native CUDA fused MoE masked combine + shared residual (csrc/kernels/moe/moe_masked_ops.cu)",
+)
+def moe_masked_combine_cuda(
+    w2_out: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    slot_pos: torch.Tensor,
+    *,
+    shared_out: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    import lightops._lightops_C  # noqa: F401
+
+    m = topk_ids.shape[0]
+    h = w2_out.shape[-1]
+    res = out if out is not None else torch.empty((m, h), dtype=w2_out.dtype, device=w2_out.device)
+    torch.ops._lightops_C.moe_masked_combine(
+        w2_out.contiguous(),
+        topk_ids.to(torch.int32).contiguous(),
+        topk_weights.float().contiguous(),
+        slot_pos.to(torch.int32).contiguous(),
+        shared_out.contiguous() if shared_out is not None else None,
+        res,
+    )
+    return res

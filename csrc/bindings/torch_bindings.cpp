@@ -8,6 +8,17 @@ void silu_and_mul_fp8_quant_cuda(
     torch::Tensor& out_fp8,
     torch::Tensor& out_scale
 );
+void silu_and_mul_fp8_quant_masked_cuda(
+    const torch::Tensor& gate_up,
+    const torch::Tensor& masked_m,
+    torch::Tensor& out_fp8,
+    torch::Tensor& out_scale
+);
+void fp8_dynamic_quant_cuda(
+    const torch::Tensor& x,
+    torch::Tensor& out_fp8,
+    torch::Tensor& out_scale
+);
 void mhc4_post_cuda(
     const torch::Tensor& residual,
     const torch::Tensor& branch_out,
@@ -78,6 +89,16 @@ void fp8_grouped_gemm_masked_sm100_cuda(
     const torch::Tensor& masked_m,
     torch::Tensor& out,
     int64_t expected_m
+);
+void bf16_gemm_cuda(
+    const torch::Tensor& a,
+    const torch::Tensor& b,
+    torch::Tensor& out
+);
+void bf16_head_gemm_nt_cuda(
+    const torch::Tensor& x,
+    const torch::Tensor& w,
+    torch::Tensor& out
 );
 #endif
 
@@ -196,6 +217,23 @@ void moe_topk_route_cuda(
     double routed_scaling_factor,
     bool renormalize
 );
+void moe_masked_scatter_fp8_cuda(
+    const torch::Tensor& x_fp8,
+    const torch::Tensor& x_scale,
+    const torch::Tensor& topk_ids,
+    torch::Tensor& out_fp8,
+    torch::Tensor& out_scale,
+    torch::Tensor& masked_m,
+    torch::Tensor& slot_pos
+);
+void moe_masked_combine_cuda(
+    const torch::Tensor& w2_out,
+    const torch::Tensor& topk_ids,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& slot_pos,
+    c10::optional<torch::Tensor> shared_out,
+    torch::Tensor& out
+);
 #endif
 #ifdef LIGHTOPS_HAS_spec
 void sample_argmax_cuda(
@@ -254,6 +292,8 @@ void hicache_dma_transfer_cuda(
 TORCH_LIBRARY(_lightops_C, m) {
 #ifdef LIGHTOPS_HAS_norm_residual
     m.def("silu_and_mul_fp8_quant(Tensor gate_up, Tensor(a!) out_fp8, Tensor(b!) out_scale) -> ()");
+    m.def("silu_and_mul_fp8_quant_masked(Tensor gate_up, Tensor masked_m, Tensor(a!) out_fp8, Tensor(b!) out_scale) -> ()");
+    m.def("fp8_dynamic_quant(Tensor x, Tensor(a!) out_fp8, Tensor(b!) out_scale) -> ()");
     m.def("mhc4_post_expand(Tensor residual, Tensor branch_out, Tensor post_mix, Tensor comb_mix, Tensor(a!) out_residual) -> ()");
     m.def("mhc4_pre_norm_fp8_quant(Tensor residual, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, Tensor norm_weight, Tensor(a!) scratch, Tensor(b!) y_bf16, Tensor(c!) post_mix, Tensor(d!) comb_mix, Tensor? y_fp8, Tensor? y_scale, float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float post_mult, int sinkhorn_iters, float norm_eps) -> ()");
     m.def("rms_norm(Tensor x, Tensor weight, Tensor(a!) out, float eps) -> ()");
@@ -264,6 +304,8 @@ TORCH_LIBRARY(_lightops_C, m) {
     m.def("fp8_block_gemm_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor(a!) out) -> ()");
     m.def("fp8_grouped_gemm_contiguous_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor m_indices, Tensor(a!) out) -> ()");
     m.def("fp8_grouped_gemm_masked_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor masked_m, Tensor(a!) out, int expected_m) -> ()");
+    m.def("bf16_gemm(Tensor a, Tensor b, Tensor(a!) out) -> ()");
+    m.def("bf16_head_gemm_nt(Tensor x, Tensor w, Tensor(a!) out) -> ()");
 #endif
 #ifdef LIGHTOPS_HAS_kda
     m.def("kda_recurrent_decode(Tensor q, Tensor k, Tensor v, Tensor a, Tensor b_gate, Tensor A_log, Tensor dt_bias, Tensor(a!) ssm_state, Tensor cache_indices, Tensor(b!) out, float scale, bool safe_gate, float safe_gate_lower_bound, float beta_scale, bool use_qk_l2norm) -> ()");
@@ -280,6 +322,8 @@ TORCH_LIBRARY(_lightops_C, m) {
 #endif
 #ifdef LIGHTOPS_HAS_moe
     m.def("moe_topk_route(Tensor router_logits, Tensor? bias, Tensor(a!) topk_weights, Tensor(b!) topk_ids, int topk, float routed_scaling_factor, bool renormalize) -> ()");
+    m.def("moe_masked_scatter_fp8(Tensor x_fp8, Tensor x_scale, Tensor topk_ids, Tensor(a!) out_fp8, Tensor(b!) out_scale, Tensor(c!) masked_m, Tensor(d!) slot_pos) -> ()");
+    m.def("moe_masked_combine(Tensor w2_out, Tensor topk_ids, Tensor topk_weights, Tensor slot_pos, Tensor? shared_out, Tensor(a!) out) -> ()");
 #endif
 #ifdef LIGHTOPS_HAS_spec
     m.def("sample_argmax(Tensor logits, Tensor(a!) scratch_val, Tensor(b!) scratch_idx, Tensor(c!) out) -> ()");
@@ -298,6 +342,8 @@ TORCH_LIBRARY(_lightops_C, m) {
 TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
 #ifdef LIGHTOPS_HAS_norm_residual
     m.impl("silu_and_mul_fp8_quant", &lightops::silu_and_mul_fp8_quant_cuda);
+    m.impl("silu_and_mul_fp8_quant_masked", &lightops::silu_and_mul_fp8_quant_masked_cuda);
+    m.impl("fp8_dynamic_quant", &lightops::fp8_dynamic_quant_cuda);
     m.impl("mhc4_post_expand", &lightops::mhc4_post_cuda);
     m.impl("mhc4_pre_norm_fp8_quant", &lightops::mhc4_norm_fp8_quant_cuda);
     m.impl("rms_norm", &lightops::rms_norm_cuda);
@@ -308,6 +354,8 @@ TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
     m.impl("fp8_block_gemm_sm100", &lightops::fp8_block_gemm_sm100_cuda);
     m.impl("fp8_grouped_gemm_contiguous_sm100", &lightops::fp8_grouped_gemm_contiguous_sm100_cuda);
     m.impl("fp8_grouped_gemm_masked_sm100", &lightops::fp8_grouped_gemm_masked_sm100_cuda);
+    m.impl("bf16_gemm", &lightops::bf16_gemm_cuda);
+    m.impl("bf16_head_gemm_nt", &lightops::bf16_head_gemm_nt_cuda);
 #endif
 #ifdef LIGHTOPS_HAS_kda
     m.impl("kda_recurrent_decode", &lightops::kda_recurrent_decode_cuda);
@@ -324,6 +372,8 @@ TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
 #endif
 #ifdef LIGHTOPS_HAS_moe
     m.impl("moe_topk_route", &lightops::moe_topk_route_cuda);
+    m.impl("moe_masked_scatter_fp8", &lightops::moe_masked_scatter_fp8_cuda);
+    m.impl("moe_masked_combine", &lightops::moe_masked_combine_cuda);
 #endif
 #ifdef LIGHTOPS_HAS_spec
     m.impl("sample_argmax", &lightops::sample_argmax_cuda);
