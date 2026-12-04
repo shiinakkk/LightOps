@@ -129,6 +129,12 @@ def fp8_grouped_gemm_masked_cuda(
     if g == 0 or m_max == 0:
         return out
 
+    if expected_m <= 2 and a_scale.dtype == torch.float32 and b_scale.dtype == torch.float32:
+        torch.ops._lightops_C.fp8_grouped_gemm_masked_sm100(
+            a, a_scale.contiguous(), b, b_scale.contiguous(), masked_m, out, int(expected_m)
+        )
+        return out
+
     k_sf = (k // 128 + 3) // 4
     if a_scale.dtype == torch.int32:
         sfa_packed = a_scale
