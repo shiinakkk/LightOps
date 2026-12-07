@@ -8,7 +8,7 @@ from typing import Any
 import yaml
 
 from lightops.common.arch import get_arch_info
-from lightops.dispatch.registry import KernelEntry, get_kernels
+from lightops.dispatch.registry import KernelEntry, get_hot_override, get_kernels
 from lightops.dispatch.verify import is_shadow_verify_enabled, verify_against_reference
 
 _CONFIG_DIR = Path(__file__).parent / "configs"
@@ -87,12 +87,18 @@ def resolve_backend(
             return False
         return True
 
-    # 2. Hardware policy table lookup
+    # 2. Active hot-reloaded kernel override (takes precedence over static hardware policy,
+    #    while still yielding to explicit `backend=` / env overrides such as reference diff)
+    hot_entry = get_hot_override(op)
+    if hot_entry is not None and _eligible(hot_entry):
+        return hot_entry
+
+    # 3. Hardware policy table lookup
     policy_backend = _select_from_policy(op, phase, num_tokens)
     if policy_backend and policy_backend in kernels and _eligible(kernels[policy_backend]):
         return kernels[policy_backend]
 
-    # 3. Highest-priority eligible registered kernel
+    # 4. Highest-priority eligible registered kernel
     eligible_entries = [e for e in kernels.values() if _eligible(e)]
     if not eligible_entries:
         raise RuntimeError(
