@@ -165,3 +165,101 @@ def moe_fp8_w2_combine_ref(
         out.copy_(res)
         return out
     return res
+
+
+@register_kernel(
+    op="moe_contiguous_permute_fp8",
+    backend="reference",
+    arches=("any",),
+    dtypes=("any",),
+    phases=("prefill",),
+    priority=1,
+    graph_safe=False,
+    source="LightOps pure PyTorch 128-aligned contiguous FP8 MoE permute reference",
+)
+def moe_contiguous_permute_fp8_ref(
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    *,
+    block_size: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, h = x_fp8.shape
+    k_top = topk_ids.shape[1]
+    dev = x_fp8.device
+    ids_cpu = topk_ids.cpu().tolist()
+    buckets: list[list[tuple[int, int]]] = [[] for _ in range(num_experts)]
+    for mi in range(m):
+        for ki in range(k_top):
+            e = int(ids_cpu[mi][ki])
+            if 0 <= e < num_experts:
+                buckets[e].append((mi, ki))
+
+    total_rows = 0
+    for entries in buckets:
+        if entries:
+            total_rows += ((len(entries) + block_size - 1) // block_size) * block_size
+
+    scatter_map = torch.full((m, k_top), -1, dtype=torch.int32, device=dev)
+    if total_rows == 0:
+        return (
+            torch.empty((0, h), dtype=torch.float8_e4m3fn, device=dev),
+            torch.empty((0, x_scale.shape[1]), dtype=torch.float32, device=dev),
+            torch.empty((0,), dtype=torch.int32, device=dev),
+            scatter_map,
+        )
+
+    out_fp8 = torch.zeros((total_rows, h), dtype=torch.float8_e4m3fn, device=dev)
+    out_sc = torch.ones((total_rows, x_scale.shape[1]), dtype=torch.float32, device=dev)
+    m_indices = torch.full((total_rows,), -1, dtype=torch.int32, device=dev)
+
+    row = 0
+    for e, entries in enumerate(buckets):
+        if not entries:
+            continue
+        padded = ((len(entries) + block_size - 1) // block_size) * block_size
+        m_indices[row : row + padded] = e
+        for j, (mi, ki) in enumerate(entries):
+            out_fp8[row + j].copy_(x_fp8[mi])
+            out_sc[row + j].copy_(x_scale[mi])
+            scatter_map[mi, ki] = row + j
+        row += padded
+
+    return out_fp8, out_sc, m_indices, scatter_map
+
+
+@register_kernel(
+    op="moe_contiguous_unpermute",
+    backend="reference",
+    arches=("any",),
+    dtypes=("any",),
+    phases=("prefill",),
+    priority=1,
+    graph_safe=False,
+    source="LightOps pure PyTorch contiguous MoE weighted unpermute reference",
+)
+def moe_contiguous_unpermute_ref(
+    w2_out: torch.Tensor,
+    scatter_map: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    shared_out: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    m, k_top = scatter_map.shape
+    h = shared_out.shape[-1] if shared_out is not None else w2_out.shape[-1]
+    dtype = shared_out.dtype if shared_out is not None else w2_out.dtype
+    dev = scatter_map.device
+    acc = shared_out.float().clone() if shared_out is not None else torch.zeros((m, h), dtype=torch.float32, device=dev)
+    if w2_out.shape[0] > 0:
+        valid = scatter_map >= 0
+        idx = scatter_map.clamp(min=0).long()
+        gathered = w2_out[idx].float()  # [M, K, H]
+        w = (topk_weights.float() * valid.float()).unsqueeze(-1)
+        acc = acc + (gathered * w).sum(dim=1)
+    res = acc.to(dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res

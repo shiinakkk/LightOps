@@ -10,11 +10,38 @@ FP8_BLOCK_SIZE = 128
 
 
 @register_kernel(
+    op="silu_and_mul",
+    backend="reference",
+    arches=("any",),
+    dtypes=("any",),
+    phases=("prefill", "decode", "verify"),
+    priority=1,
+    graph_safe=True,
+    source="LightOps pure PyTorch SwiGLU reference",
+)
+def silu_and_mul_ref(
+    gate_up: torch.Tensor,
+    *,
+    swiglu_limit: float | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    gate, up = gate_up.float().chunk(2, dim=-1)
+    y = F.silu(gate) * up
+    if swiglu_limit is not None:
+        y = y.clamp(-swiglu_limit, swiglu_limit)
+    res = y.to(gate_up.dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
+@register_kernel(
     op="silu_and_mul_fp8_quant",
     backend="reference",
     arches=("any",),
     dtypes=("any",),
-    phases=("prefill", "decode"),
+    phases=("prefill", "decode", "verify"),
     priority=1,
     graph_safe=True,
     source="LightOps pure PyTorch golden reference",
@@ -87,7 +114,7 @@ def fp8_dynamic_quant_ref(
     backend="reference",
     arches=("any",),
     dtypes=("any",),
-    phases=("prefill", "decode"),
+    phases=("prefill", "decode", "verify"),
     priority=1,
     graph_safe=True,
     source="LightOps pure PyTorch golden reference",
@@ -186,7 +213,7 @@ def layer_norm_ref(
     backend="reference",
     arches=("any",),
     dtypes=("any",),
-    phases=("prefill", "decode"),
+    phases=("prefill", "decode", "verify"),
     priority=1,
     graph_safe=True,
     source="LightOps pure PyTorch golden reference",
@@ -215,11 +242,58 @@ def mhc4_post_expand_ref(
 
 
 @register_kernel(
+    op="mhc4_pre",
+    backend="reference",
+    arches=("any",),
+    dtypes=("any",),
+    phases=("prefill", "decode", "verify"),
+    priority=1,
+    graph_safe=True,
+    source="LightOps pure PyTorch unfused mHC4 pre-combine golden reference",
+)
+def mhc4_pre_ref(
+    residual: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    *,
+    rms_eps: float = 1e-6,
+    hc_pre_eps: float = 1e-6,
+    hc_sinkhorn_eps: float = 1e-6,
+    post_mult: float = 2.0,
+    sinkhorn_iters: int = 20,
+    workspace: object | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    del workspace
+    m, hc, h = residual.shape
+    x_flat = residual.float().reshape(m, hc * h)
+    rms_inv = torch.rsqrt(x_flat.pow(2).mean(dim=-1, keepdim=True) + rms_eps)
+    mixes = (x_flat @ hc_fn.float().t()) * rms_inv  # [M, 24]
+
+    scale = hc_scale.float()
+    base = hc_base.float()
+    pre = torch.sigmoid(mixes[:, :hc] * scale[0] + base[:hc]) + hc_pre_eps
+    post = torch.sigmoid(mixes[:, hc : 2 * hc] * scale[1] + base[hc : 2 * hc]) * post_mult
+
+    cm = (mixes[:, 2 * hc :] * scale[2] + base[2 * hc :]).reshape(m, hc, hc)
+    cm = cm - cm.amax(dim=-1, keepdim=True)
+    cm = torch.exp(cm)
+    cm = cm / cm.sum(dim=-1, keepdim=True) + hc_sinkhorn_eps
+    cm = cm / (cm.sum(dim=-2, keepdim=True) + hc_sinkhorn_eps)
+    for _ in range(sinkhorn_iters - 1):
+        cm = cm / (cm.sum(dim=-1, keepdim=True) + hc_sinkhorn_eps)
+        cm = cm / (cm.sum(dim=-2, keepdim=True) + hc_sinkhorn_eps)
+
+    layer_in = torch.einsum("ms,msh->mh", pre, residual.float()).to(residual.dtype)
+    return layer_in, post, cm
+
+
+@register_kernel(
     op="mhc4_pre_norm_fp8_quant",
     backend="reference",
     arches=("any",),
     dtypes=("any",),
-    phases=("prefill", "decode"),
+    phases=("prefill", "decode", "verify"),
     priority=1,
     graph_safe=True,
     source="LightOps pure PyTorch golden reference",

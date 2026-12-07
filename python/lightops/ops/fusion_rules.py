@@ -22,6 +22,7 @@ class FusionRule:
     priority: int = 50
     enabled: bool = True
     can_fuse: CanFuseFn | None = None
+    preserve_intermediate_outputs: bool = False
     description: str = ""
 
 
@@ -79,6 +80,27 @@ register_fusion_rule(
 
 register_fusion_rule(
     FusionRule(
+        target="mhc4_post_pre_norm_fp8_quant",
+        pattern=("mhc4_post_expand", "mhc4_pre_norm_fp8_quant"),
+        phases=("prefill", "decode", "verify"),
+        priority=75,
+        preserve_intermediate_outputs=True,
+        description="Cross-sublayer fuse mHC4 post-expand + next sublayer mHC4 pre + RMSNorm + FP8 quant",
+    )
+)
+
+register_fusion_rule(
+    FusionRule(
+        target="moe_fp8_w2_combine",
+        pattern=("fp8_grouped_gemm_masked", "moe_masked_combine"),
+        phases=("decode", "verify"),
+        priority=72,
+        description="Output-stationary fuse MoE W2 masked FP8 GEMM + weighted combine (+ optional shared residual)",
+    )
+)
+
+register_fusion_rule(
+    FusionRule(
         target="mhc4_pre_norm_fp8_quant",
         pattern=("mhc4_pre", "rms_norm", "fp8_dynamic_quant"),
         phases=("prefill", "decode", "verify"),
@@ -104,6 +126,17 @@ register_fusion_rule(
         phases=("prefill", "decode", "verify"),
         priority=60,
         description="Fuse SwiGLU (with optional swiglu_limit) + 1x128 FP8 E4M3 quant",
+    )
+)
+
+register_fusion_rule(
+    FusionRule(
+        target="fused_rms_norm_fp8_quant",
+        pattern=("rms_norm", "fp8_dynamic_quant"),
+        phases=("prefill", "decode", "verify"),
+        priority=58,
+        preserve_intermediate_outputs=True,
+        description="Fuse RMSNorm + 1x128 FP8 E4M3 dynamic quant",
     )
 )
 

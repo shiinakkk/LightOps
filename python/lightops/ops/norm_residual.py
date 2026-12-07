@@ -101,6 +101,62 @@ _DTYPE_TAG = {
 }
 
 
+def silu_and_mul(
+    gate_up: torch.Tensor,
+    *,
+    swiglu_limit: float | None = None,
+    out: torch.Tensor | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> torch.Tensor:
+    """Unfused SwiGLU activation: SiLU(gate) * up (with optional swiglu_limit clamp)."""
+    return dispatch(
+        "silu_and_mul",
+        gate_up,
+        swiglu_limit=swiglu_limit,
+        out=out,
+        phase=phase,
+        dtype=_DTYPE_TAG.get(gate_up.dtype, "any"),
+        num_tokens=gate_up.shape[0] if gate_up.ndim >= 2 else 1,
+        backend=backend,
+    )
+
+
+def mhc4_pre(
+    residual: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    *,
+    rms_eps: float = 1e-6,
+    hc_pre_eps: float = 1e-6,
+    hc_sinkhorn_eps: float = 1e-6,
+    post_mult: float = 2.0,
+    sinkhorn_iters: int = 20,
+    workspace: object | None = None,
+    phase: str = "decode",
+    backend: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Unfused 4-stream mHC pre-projection + Sinkhorn-20 -> (layer_in, post_mix, comb_mix)."""
+    return dispatch(
+        "mhc4_pre",
+        residual,
+        hc_fn,
+        hc_scale,
+        hc_base,
+        rms_eps=rms_eps,
+        hc_pre_eps=hc_pre_eps,
+        hc_sinkhorn_eps=hc_sinkhorn_eps,
+        post_mult=post_mult,
+        sinkhorn_iters=sinkhorn_iters,
+        workspace=workspace,
+        phase=phase,
+        dtype=_DTYPE_TAG.get(residual.dtype, "any"),
+        num_tokens=residual.shape[0],
+        backend=backend,
+    )
+
+
 def silu_and_mul_fp8_quant(
     gate_up: torch.Tensor,
     *,

@@ -23,6 +23,12 @@ register_isa(
     OpISASpec(name="moe_masked_combine", domain="moe", supported_dtypes=("bf16",))
 )
 register_isa(
+    OpISASpec(name="moe_contiguous_permute_fp8", domain="moe", supported_dtypes=("fp8_e4m3",), phases=("prefill",))
+)
+register_isa(
+    OpISASpec(name="moe_contiguous_unpermute", domain="moe", supported_dtypes=("bf16",), phases=("prefill",))
+)
+register_isa(
     OpISASpec(
         name="mega_fp8_moe_ep",
         domain="moe",
@@ -168,5 +174,55 @@ def moe_fp8_w2_combine(
         phase=phase,
         dtype="fp8_e4m3",
         num_tokens=topk_ids.shape[0],
+        backend=backend,
+    )
+
+
+def moe_contiguous_permute_fp8(
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    *,
+    block_size: int = 128,
+    phase: str = "prefill",
+    backend: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Permute FP8 tokens into 128-aligned contiguous expert groups for prefill grouped GEMM."""
+    return dispatch(
+        "moe_contiguous_permute_fp8",
+        x_fp8,
+        x_scale,
+        topk_ids,
+        num_experts,
+        block_size=block_size,
+        phase=phase,
+        dtype="fp8_e4m3",
+        num_tokens=x_fp8.shape[0],
+        backend=backend,
+    )
+
+
+def moe_contiguous_unpermute(
+    w2_out: torch.Tensor,
+    scatter_map: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    shared_out: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    phase: str = "prefill",
+    backend: str | None = None,
+) -> torch.Tensor:
+    """Weighted unpermute from 128-aligned contiguous MoE output + optional shared residual."""
+    return dispatch(
+        "moe_contiguous_unpermute",
+        w2_out,
+        scatter_map,
+        topk_weights,
+        shared_out=shared_out,
+        out=out,
+        phase=phase,
+        dtype="bf16",
+        num_tokens=topk_weights.shape[0],
         backend=backend,
     )

@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from lightops.dispatch.router import dispatch
-from lightops.ops.isa import OpISASpec, register_isa
+from lightops.ops.isa import OpISASpec, register_isa, register_phase_variants
 
 register_isa(
     OpISASpec(name="dsa_indexer_topk", domain="dsa", supported_dtypes=("bf16", "fp8_e4m3"))
@@ -15,6 +15,14 @@ register_isa(
 )
 register_isa(
     OpISASpec(name="dsa_sparse_mla_decode", domain="dsa", supported_dtypes=("fp8_e4m3", "bf16"), phases=("decode", "verify"))
+)
+register_phase_variants(
+    "dsa_sparse_mla",
+    {
+        "prefill": "dsa_sparse_mla_prefill",
+        "decode": "dsa_sparse_mla_decode",
+        "verify": "dsa_sparse_mla_decode",
+    },
 )
 register_isa(
     OpISASpec(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from lightops.dispatch.router import dispatch
-from lightops.ops.isa import OpISASpec, register_isa
+from lightops.ops.isa import OpISASpec, register_isa, register_phase_variants
 
 register_isa(
     OpISASpec(name="kda_chunk_prefill", domain="kda", supported_dtypes=("bf16",), phases=("prefill",))
@@ -21,6 +21,22 @@ register_isa(
 )
 register_isa(
     OpISASpec(name="causal_conv1d_update", domain="kda", supported_dtypes=("bf16",), phases=("decode", "verify"))
+)
+register_phase_variants(
+    "kda_core",
+    {
+        "prefill": "kda_chunk_prefill",
+        "decode": "kda_recurrent_decode",
+        "verify": "kda_replayssm_verify",
+    },
+)
+register_phase_variants(
+    "causal_conv1d",
+    {
+        "prefill": "causal_conv1d_prefill",
+        "decode": "causal_conv1d_update",
+        "verify": "causal_conv1d_update",
+    },
 )
 
 

@@ -28,11 +28,29 @@ class OpISASpec:
 
 
 _ISA_REGISTRY: dict[str, OpISASpec] = {}
+_PHASE_VARIANTS: dict[str, dict[str, str]] = {}
 
 
 def register_isa(spec: OpISASpec) -> OpISASpec:
     _ISA_REGISTRY[spec.name] = spec
     return spec
+
+
+def register_phase_variants(semantic_op: str, variants: dict[str, str]) -> None:
+    """Register phase-specific LightOps ISA targets for a phase-polymorphic semantic op."""
+    _PHASE_VARIANTS[semantic_op] = dict(variants)
+
+
+def resolve_phase_variant(semantic_op: str, phase: str) -> str | None:
+    """Resolve a phase-polymorphic semantic op (e.g. 'kda_core') to its concrete ISA op."""
+    variants = _PHASE_VARIANTS.get(semantic_op)
+    if variants is None:
+        return None
+    return variants.get(phase, variants.get("default"))
+
+
+def list_phase_variants() -> dict[str, dict[str, str]]:
+    return {k: dict(v) for k, v in _PHASE_VARIANTS.items()}
 
 
 def get_isa(op_name: str) -> OpISASpec:
