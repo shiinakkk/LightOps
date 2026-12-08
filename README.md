@@ -66,6 +66,12 @@ LightOps/
 
 ## Core Operator Domains (GLM-5.3-Flash)
 
+Call operators through `lightops.ops` from a model or a weight loader. For example,
+`lightops.ops.bf16_head_gemm_nt(x, w, phase="decode")` returns the per-head projection
+and accepts an optional `out` buffer. The CUDA backend calls the native kernel;
+CPU and unsupported layouts use the reference implementation. For optional Blackwell
+weight preparation, `lightops.ops.pack_sf_ue8m0(scales)` packs FP32 block scales.
+
 - **FP8 Dense & Grouped GEMM** (DeepGEMM SM100 lineage): `fp8_block_gemm`, `fp8_grouped_gemm_{contiguous,masked}`
 - **KDA Linear Attention (34 layers)**: `kda_chunk_prefill` (with state checkpoint), `kda_recurrent_decode`, `kda_replayssm_verify`, `causal_conv1d_*`
 - **DSA Sparse Latent Attention (11 layers)**: `dsa_indexer_topk`, `dsa_sparse_mla_{prefill,decode}`, `rope_and_write_paged_kv`

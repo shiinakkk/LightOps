@@ -22,6 +22,7 @@ MODULE_SOURCES: dict[str, list[str]] = {
         "csrc/kernels/norm_residual/mhc4.cu",
     ],
     "gemm": [
+        "csrc/kernels/gemm/bf16_gemm_sm100.cu",
         "csrc/kernels/gemm/fp8_block_gemm_decode.cu",
         "csrc/kernels/gemm/fp8_block_gemm_sm100.cu",
     ],
