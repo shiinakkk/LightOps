@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -25,6 +27,15 @@ class Workspace:
     def reset(self) -> None:
         self.offset = 0
 
+    @contextmanager
+    def scoped(self) -> Iterator[Workspace]:
+        """Reclaim temporary scratch space after a single stream-ordered kernel completes."""
+        saved = self.offset
+        try:
+            yield self
+        finally:
+            self.offset = saved
+
     def slice(
         self,
         shape: tuple[int, ...],
@@ -38,9 +49,13 @@ class Workspace:
         nbytes = numel * torch.empty((), dtype=dtype).element_size()
         end = aligned_off + nbytes
         if end > self.capacity_bytes:
-            raise RuntimeError(
-                f"Workspace overflow: requested {end} bytes, capacity {self.capacity_bytes} bytes"
-            )
+            # Strict zero-malloc inside CUDA Graph capture; allow eager prefill fallback for long seqs
+            if self.buffer.is_cuda and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"Workspace overflow during CUDA Graph capture: requested {end} bytes, "
+                    f"capacity {self.capacity_bytes} bytes"
+                )
+            return torch.empty(shape, dtype=dtype, device=self.buffer.device)
         raw = self.buffer[aligned_off:end]
         self.offset = end
         return raw.view(dtype).view(shape)

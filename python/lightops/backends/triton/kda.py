@@ -77,43 +77,33 @@ if _HAS_TRITON:
         beta = beta_scale * tl.sigmoid(b_val)  # [BT]
         beta = tl.where(mask_t, beta, 0.0)
 
-        tl.store(q_norm_ptr + base_th, q.to(tl.bfloat16), mask=mask_t[:, None])
-        tl.store(k_norm_ptr + base_th, k.to(tl.bfloat16), mask=mask_t[:, None])
+        tl.store(q_norm_ptr + base_th, q, mask=mask_t[:, None])
+        tl.store(k_norm_ptr + base_th, k, mask=mask_t[:, None])
         tl.store(g_cum_ptr + base_th, g_cum, mask=mask_t[:, None])
 
-        # Build strictly lower-triangular A[i, j] = beta[i] * sum_d(k[i,d] * exp(g_cum[i,d] - g_cum[j,d]) * k[j,d])
-        # Compute via element-wise stable exponential: exp(g_cum[i] - g_cum[j]) using shifted g_cum
-        # For numerical stability (g_cum <= 0, max shift ~ -320 for BT=64), split into 4 sub-blocks of 16
-        # or compute row-by-row forward substitution directly on BT=64!
-        # Since BT=64, we compute A_mat [BT, BT] via chunk-midpoint shift to avoid overflow:
-        g_mid = tl.sum(g_cum, axis=0) / BT  # [D] average log-decay in chunk
-        k_exp_pos = k * tl.exp(g_cum - g_mid[None, :])  # [BT, D]
-        k_exp_neg = k * tl.exp(g_mid[None, :] - g_cum)  # [BT, D]
-        # Only lower triangle (i > j) is used, where g_cum[i] <= g_cum[j] so g_cum[i] - g_cum[j] <= 0!
-        # However, if g_cum range > 80, exp(g_mid - g_cum) could overflow float32 -> clamp shift cleanly.
-        # Exact, overflow-free A[i, j] via direct 16-row sub-chunking:
-        # Here we solve (I + A) W = beta * exp(g_cum) * K and (I + A) U = beta * V
-        # by exact Neumann-free forward substitution in 16x16 sub-tiles (4x4 = 16 tiny ops).
+        # Solve (I + A) W = beta * exp(g_cum) * K and (I + A) U = beta * V in exact FP32.
         rhs_w = (k * tl.exp(g_cum)) * beta[:, None]  # [BT, D]
         rhs_u = v * beta[:, None]                    # [BT, D]
 
-        # For BT=16 and safe_gate_lower_bound=-5.0, max |g_cum - g_mid| <= 40.0:
-        # exp(+-40) ~ 2.3e+-17 is 100% inside FP32 normal range with zero clamping/overflow!
+        # Shift by chunk midpoint so exp(+-delta) stays strictly within FP32 normal range.
+        # Use IEEE FP32 tl.dot to prevent TF32 rounding from destabilizing Householder products
+        # over hundreds of chunks (e.g. 2K-16K+ long-context prefill).
         idx = tl.arange(0, BT)
+        g_mid = tl.sum(g_cum, axis=0) / BT  # [D]
         g_shift = g_mid[None, :]
-        k_pos = k * tl.exp(g_cum - g_shift)
-        k_neg = k * tl.exp(g_shift - g_cum)
-        A = tl.dot(k_pos, tl.trans(k_neg), out_dtype=tl.float32) * beta[:, None]
+        k_pos = k * tl.exp(tl.maximum(tl.minimum(g_cum - g_shift, 40.0), -40.0))
+        k_neg = k * tl.exp(tl.maximum(tl.minimum(g_shift - g_cum, 40.0), -40.0))
+        A = tl.dot(k_pos, tl.trans(k_neg), out_dtype=tl.float32, input_precision="ieee") * beta[:, None]
         A = tl.where(idx[:, None] > idx[None, :], A, 0.0)
 
-        # Exact (I + A)^{-1} for strictly lower-triangular BT=16 via shared delta_rule primitive
+        # Exact (I + A)^{-1} for strictly lower-triangular BT=16 via forward substitution
         inv = invert_unit_lower_tri_16(A, idx)
 
-        W = tl.dot(inv, rhs_w, out_dtype=tl.float32)
-        U = tl.dot(inv, rhs_u, out_dtype=tl.float32)
+        W = tl.dot(inv, rhs_w, out_dtype=tl.float32, input_precision="ieee")
+        U = tl.dot(inv, rhs_u, out_dtype=tl.float32, input_precision="ieee")
 
-        tl.store(w_ptr + base_th, W.to(tl.bfloat16), mask=mask_t[:, None])
-        tl.store(u_ptr + base_th, U.to(tl.bfloat16), mask=mask_t[:, None])
+        tl.store(w_ptr + base_th, W, mask=mask_t[:, None])
+        tl.store(u_ptr + base_th, U, mask=mask_t[:, None])
 
     @triton.jit
     def _kda_chunk_state_and_out_kernel(
@@ -164,8 +154,8 @@ if _HAS_TRITON:
 
             # Intra-chunk output: causal_mask(q_g @ k_inv_g^T) @ v_new (zero overflow for BT=16)
             g_mid = tl.sum(g_cum, axis=0) / BT
-            q_pos = q * tl.exp(g_cum - g_mid[None, :])
-            k_neg = k * tl.exp(g_mid[None, :] - g_cum)
+            q_pos = q * tl.exp(tl.maximum(tl.minimum(g_cum - g_mid[None, :], 40.0), -40.0))
+            k_neg = k * tl.exp(tl.maximum(tl.minimum(g_mid[None, :] - g_cum, 40.0), -40.0))
             attn = tl.dot(q_pos, tl.trans(k_neg), out_dtype=tl.float32)
             attn = tl.where(idx[:, None] >= idx[None, :], attn, 0.0)
             o_intra = tl.dot(attn, v_new, out_dtype=tl.float32)
@@ -182,6 +172,368 @@ if _HAS_TRITON:
 
         # Store final state back as [BV, K]
         tl.store(state_base + offs_v[None, :] * D + offs_k[:, None], h.to(ssm_state_ptr.dtype.element_ty))
+
+    @triton.jit
+    def _kda_chunk_state_only_kernel(
+        k_norm_ptr,
+        g_cum_ptr,
+        w_ptr,
+        u_ptr,
+        ssm_state_ptr,
+        h_snap_ptr,      # [num_chunks, H, D, D] bf16 (K-major: [K, V])
+        v_new_ptr,       # [T, H, D] fp32
+        T,
+        H,
+        slot,
+        BT: tl.constexpr,
+        D: tl.constexpr,
+        BV: tl.constexpr,
+    ):
+        """Stage 2 (FLA 3-stage split): Minimal sequential state recurrence (only 2 tl.dots/chunk)."""
+        pid_h = tl.program_id(0)
+        pid_v = tl.program_id(1)
+        offs_k = tl.arange(0, D)
+        offs_v = pid_v * BV + tl.arange(0, BV)
+        idx = tl.arange(0, BT)
+
+        state_base = ssm_state_ptr + (slot * H + pid_h) * (D * D)
+        h = tl.load(state_base + offs_v[None, :] * D + offs_k[:, None]).to(tl.float32)  # [K, BV]
+
+        num_chunks = tl.cdiv(T, BT)
+        for c in range(0, num_chunks):
+            # Snapshot pre-chunk state h [K, BV] in BF16 for parallel Stage 3
+            snap_base = h_snap_ptr + (c * H + pid_h) * (D * D)
+            tl.store(snap_base + offs_k[:, None] * D + offs_v[None, :], h.to(tl.bfloat16))
+
+            offs_t = c * BT + idx
+            mask_t = offs_t < T
+            base_k = offs_t[:, None] * (H * D) + pid_h * D + offs_k[None, :]
+            base_v = offs_t[:, None] * (H * D) + pid_h * D + offs_v[None, :]
+
+            k = tl.load(k_norm_ptr + base_k, mask=mask_t[:, None], other=0.0).to(tl.float32)
+            g_cum = tl.load(g_cum_ptr + base_k, mask=mask_t[:, None], other=0.0).to(tl.float32)
+            w = tl.load(w_ptr + base_k, mask=mask_t[:, None], other=0.0).to(tl.float32)
+            u = tl.load(u_ptr + base_v, mask=mask_t[:, None], other=0.0).to(tl.float32)
+
+            v_new = u - tl.dot(w, h, out_dtype=tl.float32)
+            tl.store(v_new_ptr + base_v, v_new, mask=mask_t[:, None])
+
+            last_t = tl.minimum((c + 1) * BT, T) - 1
+            g_last = tl.load(g_cum_ptr + last_t * (H * D) + pid_h * D + offs_k).to(tl.float32)
+            h = h * tl.exp(g_last)[:, None]
+            k_dec = k * tl.exp(tl.where(mask_t[:, None], g_last[None, :] - g_cum, -80.0))
+            h = h + tl.dot(tl.trans(k_dec), v_new, out_dtype=tl.float32)
+
+        tl.store(state_base + offs_v[None, :] * D + offs_k[:, None], h.to(ssm_state_ptr.dtype.element_ty))
+
+    @triton.jit
+    def _kda_chunk_out_parallel_kernel(
+        q_norm_ptr,
+        k_norm_ptr,
+        g_cum_ptr,
+        h_snap_ptr,
+        v_new_ptr,
+        out_ptr,
+        T,
+        H,
+        BT: tl.constexpr,
+        D: tl.constexpr,
+        BV: tl.constexpr,
+    ):
+        """Stage 3 (100% parallel across all chunks & heads): Inter + Intra chunk output."""
+        pid_c = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        pid_v = tl.program_id(2)
+
+        offs_k = tl.arange(0, D)
+        offs_v = pid_v * BV + tl.arange(0, BV)
+        idx = tl.arange(0, BT)
+        offs_t = pid_c * BT + idx
+        mask_t = offs_t < T
+
+        base_k = offs_t[:, None] * (H * D) + pid_h * D + offs_k[None, :]
+        base_v = offs_t[:, None] * (H * D) + pid_h * D + offs_v[None, :]
+
+        q = tl.load(q_norm_ptr + base_k, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        k = tl.load(k_norm_ptr + base_k, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        g_cum = tl.load(g_cum_ptr + base_k, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        v_new = tl.load(v_new_ptr + base_v, mask=mask_t[:, None], other=0.0).to(tl.float32)
+
+        snap_base = h_snap_ptr + (pid_c * H + pid_h) * (D * D)
+        h = tl.load(snap_base + offs_k[:, None] * D + offs_v[None, :]).to(tl.float32)
+
+        q_g = q * tl.exp(g_cum)
+        o_inter = tl.dot(q_g, h, out_dtype=tl.float32)
+
+        g_mid = tl.sum(g_cum, axis=0) / BT
+        q_pos = q * tl.exp(tl.maximum(tl.minimum(g_cum - g_mid[None, :], 40.0), -40.0))
+        k_neg = k * tl.exp(tl.maximum(tl.minimum(g_mid[None, :] - g_cum, 40.0), -40.0))
+        attn = tl.dot(q_pos, tl.trans(k_neg), out_dtype=tl.float32)
+        attn = tl.where(idx[:, None] >= idx[None, :], attn, 0.0)
+        o_intra = tl.dot(attn, v_new, out_dtype=tl.float32)
+
+        tl.store(out_ptr + base_v, (o_inter + o_intra).to(tl.bfloat16), mask=mask_t[:, None])
+
+    @triton.jit
+    def _kda_chunk_state_only_bf16_kernel(
+        k_norm_ptr,      # [T, H, D] bf16
+        g_cum_ptr,       # [T, H, D] fp32
+        w_ptr,           # [T, H, D] bf16
+        u_ptr,           # [T, H, D] bf16
+        ssm_state_ptr,
+        h_snap_ptr,      # [num_chunks, H, D, D] bf16 (K-major: [K, V])
+        v_new_ptr,       # [T, H, D] bf16
+        T,
+        H,
+        slot,
+        BT: tl.constexpr,
+        D: tl.constexpr,
+        BV: tl.constexpr,
+    ):
+        """Stage 2 (BT=64, BF16 Tensor Core): FP32 recurrent state h, BF16 tl.dot with FP32 accum."""
+        pid_h = tl.program_id(0)
+        pid_v = tl.program_id(1)
+        offs_k = tl.arange(0, D)
+        offs_v = pid_v * BV + tl.arange(0, BV)
+        idx = tl.arange(0, BT)
+
+        state_base = ssm_state_ptr + (slot * H + pid_h) * (D * D)
+        h = tl.load(state_base + offs_v[None, :] * D + offs_k[:, None]).to(tl.float32)
+
+        num_chunks = tl.cdiv(T, BT)
+        for c in range(0, num_chunks):
+            h_bf16 = h.to(tl.bfloat16)
+            snap_base = h_snap_ptr + (c * H + pid_h) * (D * D)
+            tl.store(snap_base + offs_k[:, None] * D + offs_v[None, :], h_bf16)
+
+            offs_t = c * BT + idx
+            mask_t = offs_t < T
+            base_k = offs_t[:, None] * (H * D) + pid_h * D + offs_k[None, :]
+            base_v = offs_t[:, None] * (H * D) + pid_h * D + offs_v[None, :]
+
+            k = tl.load(k_norm_ptr + base_k, mask=mask_t[:, None], other=0.0).to(tl.float32)
+            g_cum = tl.load(g_cum_ptr + base_k, mask=mask_t[:, None], other=0.0).to(tl.float32)
+            w = tl.load(w_ptr + base_k, mask=mask_t[:, None], other=0.0).to(tl.bfloat16)
+            u = tl.load(u_ptr + base_v, mask=mask_t[:, None], other=0.0).to(tl.float32)
+
+            v_new = u - tl.dot(w, h_bf16, out_dtype=tl.float32)
+            v_new_bf16 = v_new.to(tl.bfloat16)
+            tl.store(v_new_ptr + base_v, v_new_bf16, mask=mask_t[:, None])
+
+            last_t = tl.minimum((c + 1) * BT, T) - 1
+            g_last = tl.load(g_cum_ptr + last_t * (H * D) + pid_h * D + offs_k).to(tl.float32)
+            h = h * tl.exp(g_last)[:, None]
+            k_dec = (k * tl.exp(tl.where(mask_t[:, None], g_last[None, :] - g_cum, -80.0))).to(tl.bfloat16)
+            h = h + tl.dot(tl.trans(k_dec), v_new_bf16, out_dtype=tl.float32)
+
+        tl.store(state_base + offs_v[None, :] * D + offs_k[:, None], h.to(ssm_state_ptr.dtype.element_ty))
+
+    @triton.jit
+    def _kda_chunk_prep_and_wy64_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        a_ptr,
+        b_ptr,
+        A_log_ptr,
+        dt_bias_ptr,
+        q_norm_ptr,
+        k_norm_ptr,
+        g_cum_ptr,
+        w_ptr,
+        u_ptr,
+        T,
+        H,
+        scale,
+        safe_gate_lower_bound,
+        beta_scale,
+        SAFE_GATE: tl.constexpr,
+        USE_QK_L2NORM: tl.constexpr,
+        D: tl.constexpr,
+    ):
+        """Stage 1 (BT=64, zero-spill BF16-TC): Overflow-free hierarchical 4x16 WY solve.
+
+        Loops over the four 16-row sub-blocks sequentially (keeping only one 16x128 tile in
+        registers to avoid spilling) with exact FP32 diagonal forward substitution and
+        boundary-pivoted off-diagonal BF16 Tensor Core updates.
+        """
+        pid_c = tl.program_id(0)
+        pid_h = tl.program_id(1)
+
+        offs_d = tl.arange(0, D)
+        idx16 = tl.arange(0, 16)
+        dt_b = tl.load(dt_bias_ptr + pid_h * D + offs_d).to(tl.float32)
+        exp_A = tl.exp(tl.load(A_log_ptr + pid_h).to(tl.float32))
+
+        c_base = pid_c * 64
+        g_end = tl.zeros([D], dtype=tl.float32)
+
+        for sub in range(4):
+            t_p = c_base + sub * 16 + idx16
+            m_p = t_p < T
+            b_th = t_p[:, None] * (H * D) + pid_h * D + offs_d[None, :]
+
+            q_p = tl.load(q_ptr + b_th, mask=m_p[:, None], other=0.0).to(tl.float32)
+            k_p = tl.load(k_ptr + b_th, mask=m_p[:, None], other=0.0).to(tl.float32)
+            v_p = tl.load(v_ptr + b_th, mask=m_p[:, None], other=0.0).to(tl.float32)
+            a_p = tl.load(a_ptr + b_th, mask=m_p[:, None], other=0.0).to(tl.float32)
+            bt_p = tl.where(
+                m_p,
+                beta_scale * tl.sigmoid(tl.load(b_ptr + t_p * H + pid_h, mask=m_p, other=0.0).to(tl.float32)),
+                0.0,
+            )
+
+            if USE_QK_L2NORM:
+                q_p = l2_normalize_rows(q_p)
+                k_p = l2_normalize_rows(k_p)
+            q_p = q_p * scale
+            g_p = tl.where(m_p[:, None], kda_gate_log_decay(a_p, dt_b, exp_A, safe_gate_lower_bound, SAFE_GATE), 0.0)
+            gc_loc = tl.cumsum(g_p, axis=0)
+            gc_p = gc_loc + g_end[None, :]
+
+            tl.store(q_norm_ptr + b_th, q_p.to(tl.bfloat16), mask=m_p[:, None])
+            tl.store(k_norm_ptr + b_th, k_p.to(tl.bfloat16), mask=m_p[:, None])
+            tl.store(g_cum_ptr + b_th, gc_p, mask=m_p[:, None])
+
+            gm = tl.sum(gc_loc, axis=0) / 16.0
+            kp = (k_p * tl.exp(tl.maximum(tl.minimum(gc_loc - gm[None, :], 40.0), -40.0))).to(tl.bfloat16)
+            kn = (k_p * tl.exp(tl.maximum(tl.minimum(gm[None, :] - gc_loc, 40.0), -40.0))).to(tl.bfloat16)
+            A_pp = tl.where(
+                idx16[:, None] > idx16[None, :],
+                tl.dot(kp, tl.trans(kn), out_dtype=tl.float32) * bt_p[:, None],
+                0.0,
+            )
+            L_pp = invert_unit_lower_tri_16(A_pp, idx16).to(tl.bfloat16)
+
+            rw = (k_p * tl.exp(gc_p)) * bt_p[:, None]
+            ru = v_p * bt_p[:, None]
+
+            if sub > 0:
+                k_piv = (k_p * tl.exp(gc_loc)).to(tl.bfloat16)
+                for q_sub in range(sub):
+                    t_q = c_base + q_sub * 16 + idx16
+                    m_q = t_q < T
+                    bq_th = t_q[:, None] * (H * D) + pid_h * D + offs_d[None, :]
+                    k_q = tl.load(k_norm_ptr + bq_th, mask=m_q[:, None], other=0.0).to(tl.float32)
+                    gc_q = tl.load(g_cum_ptr + bq_th, mask=m_q[:, None], other=0.0).to(tl.float32)
+                    W_q = tl.load(w_ptr + bq_th, mask=m_q[:, None], other=0.0).to(tl.bfloat16)
+                    U_q = tl.load(u_ptr + bq_th, mask=m_q[:, None], other=0.0).to(tl.bfloat16)
+                    kq_piv = (k_q * tl.exp(g_end[None, :] - gc_q)).to(tl.bfloat16)
+                    A_pq = (tl.dot(k_piv, tl.trans(kq_piv), out_dtype=tl.float32) * bt_p[:, None]).to(tl.bfloat16)
+                    rw = rw - tl.dot(A_pq, W_q, out_dtype=tl.float32)
+                    ru = ru - tl.dot(A_pq, U_q, out_dtype=tl.float32)
+
+            W_p = tl.dot(L_pp, rw.to(tl.bfloat16), out_dtype=tl.float32)
+            U_p = tl.dot(L_pp, ru.to(tl.bfloat16), out_dtype=tl.float32)
+            tl.store(w_ptr + b_th, W_p.to(tl.bfloat16), mask=m_p[:, None])
+            tl.store(u_ptr + b_th, U_p.to(tl.bfloat16), mask=m_p[:, None])
+            g_end = g_end + tl.sum(g_p, axis=0)
+
+    @triton.jit
+    def _kda_chunk_out_parallel64_kernel(
+        q_norm_ptr,
+        k_norm_ptr,
+        g_cum_ptr,
+        h_snap_ptr,
+        v_new_ptr,
+        out_ptr,
+        T,
+        H,
+        D: tl.constexpr,
+        BV: tl.constexpr,
+    ):
+        """Stage 3 (BT=64, 100% parallel BF16-TC across all 4x16 sub-blocks & chunks)."""
+        pid_c = tl.program_id(0)
+        pid_sub = tl.program_id(1)
+        pid_h = tl.program_id(2) % H
+        pid_v = tl.program_id(2) // H
+
+        offs_k = tl.arange(0, D)
+        offs_v = pid_v * BV + tl.arange(0, BV)
+        idx16 = tl.arange(0, 16)
+        c_base = pid_c * 64
+        t_p = c_base + pid_sub * 16 + idx16
+        m_p = t_p < T
+
+        base_pk = t_p[:, None] * (H * D) + pid_h * D + offs_k[None, :]
+        base_pv = t_p[:, None] * (H * D) + pid_h * D + offs_v[None, :]
+
+        q_p = tl.load(q_norm_ptr + base_pk, mask=m_p[:, None], other=0.0).to(tl.float32)
+        k_p = tl.load(k_norm_ptr + base_pk, mask=m_p[:, None], other=0.0).to(tl.float32)
+        gc_p = tl.load(g_cum_ptr + base_pk, mask=m_p[:, None], other=0.0).to(tl.float32)
+        vn_p = tl.load(v_new_ptr + base_pv, mask=m_p[:, None], other=0.0).to(tl.bfloat16)
+
+        snap_base = h_snap_ptr + (pid_c * H + pid_h) * (D * D)
+        h = tl.load(snap_base + offs_k[:, None] * D + offs_v[None, :]).to(tl.bfloat16)
+        o = tl.dot((q_p * tl.exp(gc_p)).to(tl.bfloat16), h, out_dtype=tl.float32)
+
+        gm_p = tl.sum(gc_p, axis=0) / 16.0
+        qp_d = (q_p * tl.exp(tl.maximum(tl.minimum(gc_p - gm_p[None, :], 40.0), -40.0))).to(tl.bfloat16)
+        kp_d = (k_p * tl.exp(tl.maximum(tl.minimum(gm_p[None, :] - gc_p, 40.0), -40.0))).to(tl.bfloat16)
+        attn_d = tl.where(idx16[:, None] >= idx16[None, :], tl.dot(qp_d, tl.trans(kp_d), out_dtype=tl.float32), 0.0)
+        o = o + tl.dot(attn_d.to(tl.bfloat16), vn_p, out_dtype=tl.float32)
+
+        if pid_sub > 0:
+            piv_t = tl.minimum(c_base + pid_sub * 16 - 1, T - 1)
+            g_piv = tl.load(g_cum_ptr + piv_t * (H * D) + pid_h * D + offs_k).to(tl.float32)
+            qp_piv = (q_p * tl.exp(gc_p - g_piv[None, :])).to(tl.bfloat16)
+            for sub_q in range(0, pid_sub):
+                t_q = c_base + sub_q * 16 + idx16
+                m_q = t_q < T
+                base_qk = t_q[:, None] * (H * D) + pid_h * D + offs_k[None, :]
+                base_qv = t_q[:, None] * (H * D) + pid_h * D + offs_v[None, :]
+                k_q = tl.load(k_norm_ptr + base_qk, mask=m_q[:, None], other=0.0).to(tl.float32)
+                gc_q = tl.load(g_cum_ptr + base_qk, mask=m_q[:, None], other=0.0).to(tl.float32)
+                vn_q = tl.load(v_new_ptr + base_qv, mask=m_q[:, None], other=0.0).to(tl.bfloat16)
+                kq_piv = (k_q * tl.exp(g_piv[None, :] - gc_q)).to(tl.bfloat16)
+                attn_q = tl.dot(qp_piv, tl.trans(kq_piv), out_dtype=tl.float32)
+                o = o + tl.dot(attn_q.to(tl.bfloat16), vn_q, out_dtype=tl.float32)
+
+        tl.store(out_ptr + base_pv, o.to(tl.bfloat16), mask=m_p[:, None])
+
+
+_KDA_PREFILL_BUF_CACHE: dict[tuple[torch.device, torch.dtype], dict[str, torch.Tensor]] = {}
+
+
+def _get_kda_prefill_bufs(
+    device: torch.device,
+    t_len: int,
+    h: int,
+    d: int,
+    num_chunks: int,
+    buf_dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, ...]:
+    """Reuse pre-allocated scratch buffers across KDA layers to eliminate ~12 ms/prefill alloc overhead."""
+    key = (device, buf_dtype)
+    cache = _KDA_PREFILL_BUF_CACHE.get(key)
+    need_elems = t_len * h * d
+    need_snap = num_chunks * h * d * d
+    if (
+        cache is None
+        or cache["q_norm"].numel() < need_elems
+        or cache["h_snap"].numel() < need_snap
+    ):
+        alloc_t = max(t_len, 256)
+        alloc_c = max(num_chunks, 16)
+        cache = {
+            "q_norm": torch.empty((alloc_t, h, d), dtype=buf_dtype, device=device),
+            "k_norm": torch.empty((alloc_t, h, d), dtype=buf_dtype, device=device),
+            "g_cum": torch.empty((alloc_t, h, d), dtype=torch.float32, device=device),
+            "w": torch.empty((alloc_t, h, d), dtype=buf_dtype, device=device),
+            "u": torch.empty((alloc_t, h, d), dtype=buf_dtype, device=device),
+            "v_new": torch.empty((alloc_t, h, d), dtype=buf_dtype, device=device),
+            "h_snap": torch.empty((alloc_c, h, d, d), dtype=torch.bfloat16, device=device),
+        }
+        _KDA_PREFILL_BUF_CACHE[key] = cache
+    return (
+        cache["q_norm"].view(-1)[:need_elems].view(t_len, h, d),
+        cache["k_norm"].view(-1)[:need_elems].view(t_len, h, d),
+        cache["g_cum"].view(-1)[:need_elems].view(t_len, h, d),
+        cache["w"].view(-1)[:need_elems].view(t_len, h, d),
+        cache["u"].view(-1)[:need_elems].view(t_len, h, d),
+        cache["v_new"].view(-1)[:need_elems].view(t_len, h, d),
+        cache["h_snap"].view(-1)[:need_snap].view(num_chunks, h, d, d),
+    )
 
 
 @register_kernel(
@@ -222,14 +574,79 @@ def kda_chunk_prefill_triton(
     if t_len == 0:
         return out
 
-    bt = 16
-    q_norm = torch.empty_like(q)
-    k_norm = torch.empty_like(k)
-    g_cum = torch.empty((t_len, h, d), dtype=torch.float32, device=q.device)
-    w = torch.empty_like(q)
-    u = torch.empty_like(v)
+    # Fast hierarchical BT=64 FLA 3-stage BF16-TC path for medium/long prefill (4x fewer sequential chunks!)
+    if t_len >= 256:
+        bt64 = 64
+        num_c64 = triton.cdiv(t_len, bt64)
+        if num_c64 <= 2048:
+            q_norm, k_norm, g_cum, w, u, v_new, h_snap = _get_kda_prefill_bufs(
+                q.device, t_len, h, d, num_c64, buf_dtype=torch.bfloat16
+            )
+            _kda_chunk_prep_and_wy64_kernel[(num_c64, h)](
+                q,
+                k,
+                v,
+                a,
+                b_gate,
+                A_log,
+                dt_bias,
+                q_norm,
+                k_norm,
+                g_cum,
+                w,
+                u,
+                t_len,
+                h,
+                float(scale),
+                float(safe_gate_lower_bound),
+                float(beta_scale),
+                SAFE_GATE=safe_gate,
+                USE_QK_L2NORM=use_qk_l2norm,
+                D=d,
+                num_warps=4,
+            )
+            bv_s = 32 if (d % 32 == 0) else (16 if d % 16 == 0 else 64)
+            _kda_chunk_state_only_bf16_kernel[(h, d // bv_s)](
+                k_norm,
+                g_cum,
+                w,
+                u,
+                ssm_state,
+                h_snap,
+                v_new,
+                t_len,
+                h,
+                int(cache_index),
+                BT=bt64,
+                D=d,
+                BV=bv_s,
+                num_warps=4,
+                num_stages=2,
+            )
+            bv_o = 128 if (d % 128 == 0) else (64 if d % 64 == 0 else bv_s)
+            _kda_chunk_out_parallel64_kernel[(num_c64, 4, h * (d // bv_o))](
+                q_norm,
+                k_norm,
+                g_cum,
+                h_snap,
+                v_new,
+                out,
+                t_len,
+                h,
+                D=d,
+                BV=bv_o,
+                num_warps=4,
+                num_stages=2,
+            )
+            return out
 
-    grid1 = (triton.cdiv(t_len, bt), h)
+    bt = 16
+    num_chunks = triton.cdiv(t_len, bt)
+    q_norm, k_norm, g_cum, w, u, v_new, h_snap = _get_kda_prefill_bufs(
+        q.device, t_len, h, d, min(num_chunks, 2048)
+    )
+
+    grid1 = (num_chunks, h)
     _kda_chunk_prep_and_wy_kernel[grid1](
         q,
         k,
@@ -255,7 +672,44 @@ def kda_chunk_prefill_triton(
         num_warps=4,
     )
 
-    bv = 64
+    if 16 <= num_chunks <= 2048:
+        bv_s = 32 if d % 32 == 0 else 64
+        _kda_chunk_state_only_kernel[(h, d // bv_s)](
+            k_norm,
+            g_cum,
+            w,
+            u,
+            ssm_state,
+            h_snap,
+            v_new,
+            t_len,
+            h,
+            int(cache_index),
+            BT=bt,
+            D=d,
+            BV=bv_s,
+            num_warps=4,
+            num_stages=2,
+        )
+        bv_o = 64 if d % 64 == 0 else bv_s
+        _kda_chunk_out_parallel_kernel[(num_chunks, h, d // bv_o)](
+            q_norm,
+            k_norm,
+            g_cum,
+            h_snap,
+            v_new,
+            out,
+            t_len,
+            h,
+            BT=bt,
+            D=d,
+            BV=bv_o,
+            num_warps=4,
+            num_stages=2,
+        )
+        return out
+
+    bv = 32 if (d % 32 == 0 and num_chunks >= 8) else 64
     _kda_chunk_state_and_out_kernel[(h, d // bv)](
         q_norm,
         k_norm,

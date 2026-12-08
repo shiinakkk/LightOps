@@ -19,8 +19,8 @@ __global__ void silu_and_mul_fp8_quant_kernel(
     int64_t D,
     int64_t num_groups
 ) {
-    const int64_t row = blockIdx.y;
-    const int64_t group = blockIdx.x;
+    const int64_t row = blockIdx.x;
+    const int64_t group = blockIdx.y;
     const int tid = threadIdx.x;  // 0..127
 
     const int64_t col = group * FP8_BLOCK_SIZE + tid;
@@ -128,8 +128,8 @@ __global__ void fp8_dynamic_quant_kernel(
     int64_t D,
     int64_t num_groups
 ) {
-    const int64_t row = blockIdx.y;
-    const int64_t group = blockIdx.x;
+    const int64_t row = blockIdx.x;
+    const int64_t group = blockIdx.y;
     const int tid = threadIdx.x;  // 0..127
     const int64_t col = group * FP8_BLOCK_SIZE + tid;
 
@@ -167,7 +167,7 @@ void silu_and_mul_fp8_quant_cuda(
     const int64_t num_groups = D / FP8_BLOCK_SIZE;
     if (M == 0) return;
 
-    dim3 grid(static_cast<unsigned int>(num_groups), static_cast<unsigned int>(M));
+    dim3 grid(static_cast<unsigned int>(M), static_cast<unsigned int>(num_groups));
     dim3 block(FP8_BLOCK_SIZE);
 
     silu_and_mul_fp8_quant_kernel<<<grid, block, 0, get_current_cuda_stream()>>>(
@@ -228,7 +228,7 @@ void fp8_dynamic_quant_cuda(
     const int64_t num_groups = D / FP8_BLOCK_SIZE;
     if (M == 0) return;
 
-    dim3 grid(static_cast<unsigned int>(num_groups), static_cast<unsigned int>(M));
+    dim3 grid(static_cast<unsigned int>(M), static_cast<unsigned int>(num_groups));
     fp8_dynamic_quant_kernel<<<grid, FP8_BLOCK_SIZE, 0, get_current_cuda_stream()>>>(
         reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_fp8_e4m3*>(out_fp8.data_ptr<at::Float8_e4m3fn>()),

@@ -22,15 +22,18 @@ try:
 
     @triton.jit
     def invert_unit_lower_tri_16(A, idx):
-        """Exact (I + A)^{-1} for a strictly lower-triangular 16x16 matrix via 4 Tensor Core doublings."""
-        M = -A
-        inv = tl.where(idx[:, None] == idx[None, :], 1.0, 0.0) + M
-        M2 = tl.dot(M, M, out_dtype=tl.float32)
-        inv = inv + tl.dot(inv, M2, out_dtype=tl.float32)
-        M4 = tl.dot(M2, M2, out_dtype=tl.float32)
-        inv = inv + tl.dot(inv, M4, out_dtype=tl.float32)
-        M8 = tl.dot(M4, M4, out_dtype=tl.float32)
-        inv = inv + tl.dot(inv, M8, out_dtype=tl.float32)
+        """Exact, numerically stable (I + A)^{-1} for strictly lower-triangular 16x16 A.
+
+        Uses exact FP32 forward substitution rather than Neumann power-doubling (M^2/M^4/M^8),
+        whose intermediate binomial entries reach C(15, 7) = 6435 and suffer catastrophic
+        cancellation in TF32/FP32 when beta ~ 1 and keys repeat over long sequences.
+        """
+        inv = tl.where(idx[:, None] == idx[None, :], 1.0, 0.0)
+        for i in tl.static_range(1, 16):
+            a_i = tl.sum(tl.where(idx[:, None] == i, A, 0.0), axis=0)
+            row_i = -tl.sum(a_i[:, None] * inv, axis=0)
+            row_i = tl.where(idx == i, 1.0, row_i)
+            inv = tl.where(idx[:, None] == i, row_i[None, :], inv)
         return inv
 
 except ImportError:

@@ -1,8 +1,51 @@
 from __future__ import annotations
 
+import math
+
 import torch
 
 from lightops.dispatch.registry import register_kernel
+
+
+@register_kernel(
+    op="pack_sf_ue8m0",
+    backend="cuda",
+    arches=("sm100", "sm103"),
+    dtypes=("fp32",),
+    phases=("prefill", "decode", "verify"),
+    graph_safe=True,
+    source="LightOps native UE8M0 scale packing for Blackwell GEMMs",
+)
+def pack_sf_ue8m0_cuda(
+    scale: torch.Tensor,
+    is_b_128x128: bool = True,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    import lightops._lightops_C  # noqa: F401
+
+    if scale.ndim not in (2, 3) or scale.dtype != torch.float32:
+        raise ValueError("scale must be an FP32 [rows, K_blocks] or [groups, rows, K_blocks] tensor")
+    rows = math.prod(scale.shape[:-1])
+    k_words = (scale.shape[-1] + 3) // 4
+    width = rows * 128 if is_b_128x128 else (rows + 127) // 128 * 128
+    if out is None:
+        out = torch.empty((k_words, width), dtype=torch.int32, device=scale.device)
+    elif (
+        out.dtype != torch.int32
+        or out.device != scale.device
+        or not out.is_contiguous()
+        or out.ndim != 2
+        or out.shape[0] != k_words
+        or (out.shape[1] != width if is_b_128x128 else out.shape[1] < rows)
+    ):
+        raise ValueError("out must be contiguous int32 on the scale device with the packed shape")
+    if out.numel():
+        src = scale.contiguous()
+        if out.data_ptr() < src.data_ptr() + src.nbytes and src.data_ptr() < out.data_ptr() + out.nbytes:
+            raise ValueError("the packed output must not overlap the source scales")
+        with torch.cuda.device(src.device):
+            torch.ops._lightops_C.pack_sf_ue8m0(src, out, is_b_128x128)
+    return out
 
 
 @register_kernel(
@@ -35,6 +78,15 @@ def fp8_block_gemm_cuda(
     if m <= 2 and a_scale.dtype == torch.float32 and b_scale.dtype == torch.float32:
         torch.ops._lightops_C.fp8_block_gemm_decode(a, a_scale, b, b_scale, out)
         return out
+
+    # Exact FP32 block-scaled prefill path: Blackwell tcgen05 UE8M0 hardware scaling rounds
+    # arbitrary FP32 checkpoint scales to powers of 2, so route FP32 scales to exact Triton
+    # block-scaled FP8 TensorCore GEMM unless pre-packed int32 UE8M0 scales are provided.
+    if a_scale.dtype == torch.float32 and b_scale.dtype == torch.float32:
+        from lightops.backends.triton.gemm import _HAS_TRITON, fp8_block_gemm_triton
+
+        if _HAS_TRITON:
+            return fp8_block_gemm_triton(a, a_scale, b, b_scale, out=out)
 
     # Blackwell tcgen05 hardware block-scaled 1D1D path (accepts pre-packed int32 UE8M0 or packs on the fly)
     k_sf = (k // 128 + 3) // 4
@@ -81,6 +133,14 @@ def fp8_grouped_gemm_contiguous_cuda(
         out = torch.empty((m_total, n), dtype=torch.bfloat16, device=a.device)
     if m_total == 0:
         return out
+
+    # Exact FP32 block-scaled GroupedContiguous FP8 path (avoids UE8M0 power-of-2 truncation
+    # on arbitrary FP32 checkpoint scales when pre-packed int32 UE8M0 scales are not supplied).
+    if a_scale.dtype == torch.float32 and b_scale.dtype == torch.float32:
+        from lightops.backends.triton.gemm import _HAS_TRITON, fp8_grouped_gemm_contiguous_triton
+
+        if _HAS_TRITON:
+            return fp8_grouped_gemm_contiguous_triton(a, a_scale, b, b_scale, m_indices, out=out)
 
     k_sf = (k // 128 + 3) // 4
     if a_scale.dtype == torch.int32:

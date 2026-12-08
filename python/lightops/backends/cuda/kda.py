@@ -132,6 +132,23 @@ def causal_conv1d_prefill_cuda(
     if x_flat.numel() == 0:
         return res_flat.view_as(x) if out is None else out
 
+    # For large-T prefill, the CUDA kernel loops sequentially over T per channel;
+    # route T > 64 to the T-parallel Triton kernel for ~30-50x speedup on long context.
+    if x_flat.shape[0] > 64:
+        from lightops.backends.triton.kda import _HAS_TRITON, causal_conv1d_prefill_triton
+
+        if _HAS_TRITON:
+            return causal_conv1d_prefill_triton(
+                x,
+                weight,
+                conv_state=conv_state,
+                cache_indices=cache_indices,
+                cu_seqlens=cu_seqlens,
+                bias=bias,
+                apply_silu=apply_silu,
+                out=out,
+            )
+
     w_c = (weight.squeeze(1) if weight.ndim == 3 else weight).contiguous()
     if conv_state is not None and cache_indices is None:
         cache_indices = torch.arange(b_sz, dtype=torch.int32, device=x.device)

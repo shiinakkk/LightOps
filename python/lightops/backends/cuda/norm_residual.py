@@ -261,6 +261,36 @@ def mhc4_pre_norm_fp8_quant_cuda(
 
     m, _, h = residual.shape
     dev = residual.device
+
+    # Large-M prefill path: replace per-token Split-K GEMV with Tensor Core GEMM + single-pass Triton
+    if m > 32 and h <= 4096 and (h % 128 == 0) and ((h // 128) & ((h // 128) - 1)) == 0:
+        from lightops.backends.triton.norm_residual import (
+            is_triton_available,
+            mhc4_pre_norm_fp8_quant_prefill_triton,
+        )
+
+        if is_triton_available():
+            return mhc4_pre_norm_fp8_quant_prefill_triton(
+                residual,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                norm_weight,
+                rms_eps=rms_eps,
+                hc_pre_eps=hc_pre_eps,
+                hc_sinkhorn_eps=hc_sinkhorn_eps,
+                post_mult=post_mult,
+                sinkhorn_iters=sinkhorn_iters,
+                norm_eps=norm_eps,
+                quantize_fp8=quantize_fp8,
+                y_bf16=y_bf16,
+                post_mix=post_mix,
+                comb_mix=comb_mix,
+                y_fp8=y_fp8,
+                y_scale=y_scale,
+            )
+
+    saved_ws_off = getattr(workspace, "offset", None) if workspace is not None else None
     if workspace is not None and hasattr(workspace, "slice"):
         scratch = workspace.slice((32, m, 25), torch.float32)
     else:
@@ -300,6 +330,8 @@ def mhc4_pre_norm_fp8_quant_cuda(
         int(sinkhorn_iters),
         float(norm_eps),
     )
+    if saved_ws_off is not None:
+        workspace.offset = saved_ws_off
     return y_bf16, post_mix, comb_mix, y_fp8, y_scale
 
 
@@ -342,6 +374,42 @@ def mhc4_post_pre_norm_fp8_quant_cuda(
 
     m, _, h = residual.shape
     dev = residual.device
+
+    # Large-M prefill path: fast mhc4_post_expand + Tensor Core GEMM + single-pass Triton mHC4 pre-norm-FP8
+    if m > 32 and h <= 4096 and (h % 128 == 0) and ((h // 128) & ((h // 128) - 1)) == 0:
+        from lightops.backends.triton.norm_residual import (
+            is_triton_available,
+            mhc4_pre_norm_fp8_quant_prefill_triton,
+        )
+
+        if is_triton_available():
+            if out_residual is None:
+                out_residual = torch.empty_like(residual)
+            torch.ops._lightops_C.mhc4_post_expand(
+                residual, branch_out, prev_post_mix, prev_comb_mix, out_residual
+            )
+            yb, pm, cm, yf, ys = mhc4_pre_norm_fp8_quant_prefill_triton(
+                out_residual,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                norm_weight,
+                rms_eps=rms_eps,
+                hc_pre_eps=hc_pre_eps,
+                hc_sinkhorn_eps=hc_sinkhorn_eps,
+                post_mult=post_mult,
+                sinkhorn_iters=sinkhorn_iters,
+                norm_eps=norm_eps,
+                quantize_fp8=quantize_fp8,
+                y_bf16=y_bf16,
+                post_mix=post_mix,
+                comb_mix=comb_mix,
+                y_fp8=y_fp8,
+                y_scale=y_scale,
+            )
+            return out_residual, yb, pm, cm, yf, ys
+
+    saved_ws_off = getattr(workspace, "offset", None) if workspace is not None else None
     if workspace is not None and hasattr(workspace, "slice"):
         scratch = workspace.slice((32, m, 25), torch.float32)
     else:
@@ -387,4 +455,6 @@ def mhc4_post_pre_norm_fp8_quant_cuda(
         int(sinkhorn_iters),
         float(norm_eps),
     )
+    if saved_ws_off is not None:
+        workspace.offset = saved_ws_off
     return out_residual, y_bf16, post_mix, comb_mix, y_fp8, y_scale

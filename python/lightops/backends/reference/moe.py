@@ -188,45 +188,44 @@ def moe_contiguous_permute_fp8_ref(
     m, h = x_fp8.shape
     k_top = topk_ids.shape[1]
     dev = x_fp8.device
-    ids_cpu = topk_ids.cpu().tolist()
-    buckets: list[list[tuple[int, int]]] = [[] for _ in range(num_experts)]
-    for mi in range(m):
-        for ki in range(k_top):
-            e = int(ids_cpu[mi][ki])
-            if 0 <= e < num_experts:
-                buckets[e].append((mi, ki))
 
-    total_rows = 0
-    for entries in buckets:
-        if entries:
-            total_rows += ((len(entries) + block_size - 1) // block_size) * block_size
-
-    scatter_map = torch.full((m, k_top), -1, dtype=torch.int32, device=dev)
-    if total_rows == 0:
+    flat_ids = topk_ids.reshape(-1).long()
+    valid_mask = (flat_ids >= 0) & (flat_ids < num_experts)
+    scatter_map_flat = torch.full((m * k_top,), -1, dtype=torch.int32, device=dev)
+    valid_pos = torch.nonzero(valid_mask, as_tuple=False).reshape(-1)
+    if valid_pos.numel() == 0:
         return (
             torch.empty((0, h), dtype=torch.float8_e4m3fn, device=dev),
             torch.empty((0, x_scale.shape[1]), dtype=torch.float32, device=dev),
             torch.empty((0,), dtype=torch.int32, device=dev),
-            scatter_map,
+            scatter_map_flat.view(m, k_top),
         )
+
+    valid_e = flat_ids[valid_pos]
+    counts = torch.bincount(valid_e, minlength=num_experts)
+    padded = ((counts + block_size - 1) // block_size) * block_size
+    total_rows = int(padded.sum().item())
+
+    offsets = torch.cumsum(padded, dim=0) - padded
+    cum_counts = torch.cumsum(counts, dim=0) - counts
+
+    order = torch.argsort(valid_e, stable=True)
+    orig_flat_idx = valid_pos[order]
+    sorted_e = valid_e[order]
+    local_j = torch.arange(valid_pos.numel(), device=dev, dtype=torch.long) - cum_counts[sorted_e]
+    dst_rows = offsets[sorted_e] + local_j
+    src_toks = orig_flat_idx // k_top
 
     out_fp8 = torch.zeros((total_rows, h), dtype=torch.float8_e4m3fn, device=dev)
     out_sc = torch.ones((total_rows, x_scale.shape[1]), dtype=torch.float32, device=dev)
-    m_indices = torch.full((total_rows,), -1, dtype=torch.int32, device=dev)
+    out_fp8[dst_rows] = x_fp8[src_toks]
+    out_sc[dst_rows] = x_scale[src_toks]
 
-    row = 0
-    for e, entries in enumerate(buckets):
-        if not entries:
-            continue
-        padded = ((len(entries) + block_size - 1) // block_size) * block_size
-        m_indices[row : row + padded] = e
-        for j, (mi, ki) in enumerate(entries):
-            out_fp8[row + j].copy_(x_fp8[mi])
-            out_sc[row + j].copy_(x_scale[mi])
-            scatter_map[mi, ki] = row + j
-        row += padded
-
-    return out_fp8, out_sc, m_indices, scatter_map
+    scatter_map_flat[orig_flat_idx] = dst_rows.to(torch.int32)
+    m_indices = torch.repeat_interleave(
+        torch.arange(num_experts, dtype=torch.int32, device=dev), padded
+    )
+    return out_fp8, out_sc, m_indices, scatter_map_flat.view(m, k_top)
 
 
 @register_kernel(
