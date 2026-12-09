@@ -186,6 +186,37 @@ __device__ __forceinline__ void tcgen05_mma_ws_f16_1sm(
 #endif
 }
 
+// SM100 / SM103 Unscaled FP8 E4M3 UMMA Instruction Descriptor (kind::f8f6f4 -> FP32 accum)
+__device__ __host__ __forceinline__ constexpr uint32_t make_umma_idesc_f8e4m3(
+    uint32_t M,
+    uint32_t N
+) {
+    return (1u << 4)                     // D = FP32
+         | (((N >> 3) & 0x3fu) << 17)
+         | (((M >> 4) & 0x1fu) << 24);
+}
+
+// Unscaled FP8/FP6/FP4 UMMA (1-SM CTA group, exact FP32 accumulation per K-block)
+__device__ __forceinline__ void tcgen05_mma_f8_1sm(
+    uint32_t tmem_c,
+    uint64_t desc_a,
+    uint64_t desc_b,
+    uint32_t idesc,
+    uint32_t accum_enable
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile(
+        "{\n\t"
+        ".reg .pred p;\n\t"
+        "setp.ne.b32 p, %4, 0;\n\t"
+        "tcgen05.mma.cta_group::1.kind::f8f6f4 [%0], %1, %2, %3, p;\n\t"
+        "}\n"
+        :: "r"(tmem_c), "l"(desc_a), "l"(desc_b), "r"(idesc), "r"(accum_enable)
+        : "memory"
+    );
+#endif
+}
+
 // Block-scaled FP8/FP6/FP4 UMMA (1-SM CTA group)
 __device__ __forceinline__ void tcgen05_mma_mxf8_1sm(
     uint32_t tmem_c,

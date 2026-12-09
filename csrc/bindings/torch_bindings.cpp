@@ -118,11 +118,26 @@ void fp8_block_gemm_sm100_cuda(
     const torch::Tensor& sfb_packed,
     torch::Tensor& out
 );
+void fp8_block_gemm_fp32scale_sm100_cuda(
+    const torch::Tensor& a,
+    const torch::Tensor& a_scale,
+    const torch::Tensor& b,
+    const torch::Tensor& b_scale,
+    torch::Tensor& out
+);
 void fp8_grouped_gemm_contiguous_sm100_cuda(
     const torch::Tensor& a,
     const torch::Tensor& sfa_packed,
     const torch::Tensor& b,
     const torch::Tensor& sfb_packed,
+    const torch::Tensor& m_indices,
+    torch::Tensor& out
+);
+void fp8_grouped_gemm_contiguous_fp32scale_sm100_cuda(
+    const torch::Tensor& a,
+    const torch::Tensor& a_scale,
+    const torch::Tensor& b,
+    const torch::Tensor& b_scale,
     const torch::Tensor& m_indices,
     torch::Tensor& out
 );
@@ -182,6 +197,16 @@ void causal_conv1d_update_cuda(
     const torch::Tensor& weight,
     c10::optional<torch::Tensor> bias,
     const torch::Tensor& cache_indices,
+    torch::Tensor& out,
+    bool apply_silu
+);
+void causal_conv1d_verify_cuda(
+    const torch::Tensor& x,
+    torch::Tensor& conv_state,
+    const torch::Tensor& weight,
+    c10::optional<torch::Tensor> bias,
+    const torch::Tensor& cache_indices,
+    c10::optional<torch::Tensor> step_conv_state,
     torch::Tensor& out,
     bool apply_silu
 );
@@ -370,7 +395,9 @@ TORCH_LIBRARY(_lightops_C, m) {
     m.def("fp8_block_gemm_decode(Tensor a, Tensor a_scale, Tensor b, Tensor b_scale, Tensor(a!) out) -> ()");
     m.def("pack_sf_ue8m0(Tensor scale, Tensor(a!) out_packed, bool is_b_128x128) -> ()");
     m.def("fp8_block_gemm_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor(a!) out) -> ()");
+    m.def("fp8_block_gemm_fp32scale_sm100(Tensor a, Tensor a_scale, Tensor b, Tensor b_scale, Tensor(a!) out) -> ()");
     m.def("fp8_grouped_gemm_contiguous_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor m_indices, Tensor(a!) out) -> ()");
+    m.def("fp8_grouped_gemm_contiguous_fp32scale_sm100(Tensor a, Tensor a_scale, Tensor b, Tensor b_scale, Tensor m_indices, Tensor(a!) out) -> ()");
     m.def("fp8_grouped_gemm_masked_sm100(Tensor a, Tensor sfa_packed, Tensor b, Tensor sfb_packed, Tensor masked_m, Tensor(a!) out, int expected_m) -> ()");
     m.def("moe_fp8_w2_combine_decode(Tensor a, Tensor a_scale, Tensor b, Tensor b_scale, Tensor topk_ids, Tensor topk_weights, Tensor slot_pos, Tensor? shared_out, Tensor(a!) out) -> ()");
     m.def("bf16_gemm(Tensor a, Tensor b, Tensor(a!) out) -> ()");
@@ -379,6 +406,7 @@ TORCH_LIBRARY(_lightops_C, m) {
 #ifdef LIGHTOPS_HAS_kda
     m.def("kda_recurrent_decode(Tensor q, Tensor k, Tensor v, Tensor a, Tensor b_gate, Tensor A_log, Tensor dt_bias, Tensor(a!) ssm_state, Tensor cache_indices, Tensor(b!) out, float scale, bool safe_gate, float safe_gate_lower_bound, float beta_scale, bool use_qk_l2norm) -> ()");
     m.def("causal_conv1d_update(Tensor x, Tensor(a!) conv_state, Tensor weight, Tensor? bias, Tensor cache_indices, Tensor(b!) out, bool apply_silu) -> ()");
+    m.def("causal_conv1d_verify(Tensor x, Tensor(a!) conv_state, Tensor weight, Tensor? bias, Tensor cache_indices, Tensor(b!)? step_conv_state, Tensor(c!) out, bool apply_silu) -> ()");
     m.def("causal_conv1d_prefill(Tensor x, Tensor weight, Tensor? bias, Tensor? cu_seqlens, Tensor(a!)? conv_state, Tensor? cache_indices, Tensor(b!) out, bool apply_silu) -> ()");
     m.def("kda_replayssm_verify(Tensor q, Tensor k, Tensor v, Tensor a, Tensor b_gate, Tensor A_log, Tensor dt_bias, Tensor(a!) ssm_state, Tensor cache_indices, Tensor? accept_lens, Tensor(b!)? step_states, Tensor(c!) out, float scale, bool safe_gate, float safe_gate_lower_bound, float beta_scale, bool use_qk_l2norm, bool commit_last) -> ()");
 #endif
@@ -426,7 +454,9 @@ TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
     m.impl("fp8_block_gemm_decode", &lightops::fp8_block_gemm_decode_cuda);
     m.impl("pack_sf_ue8m0", &lightops::pack_sf_ue8m0_cuda);
     m.impl("fp8_block_gemm_sm100", &lightops::fp8_block_gemm_sm100_cuda);
+    m.impl("fp8_block_gemm_fp32scale_sm100", &lightops::fp8_block_gemm_fp32scale_sm100_cuda);
     m.impl("fp8_grouped_gemm_contiguous_sm100", &lightops::fp8_grouped_gemm_contiguous_sm100_cuda);
+    m.impl("fp8_grouped_gemm_contiguous_fp32scale_sm100", &lightops::fp8_grouped_gemm_contiguous_fp32scale_sm100_cuda);
     m.impl("fp8_grouped_gemm_masked_sm100", &lightops::fp8_grouped_gemm_masked_sm100_cuda);
     m.impl("moe_fp8_w2_combine_decode", &lightops::moe_fp8_w2_combine_decode_cuda);
     m.impl("bf16_gemm", &lightops::bf16_gemm_cuda);
@@ -435,6 +465,7 @@ TORCH_LIBRARY_IMPL(_lightops_C, CUDA, m) {
 #ifdef LIGHTOPS_HAS_kda
     m.impl("kda_recurrent_decode", &lightops::kda_recurrent_decode_cuda);
     m.impl("causal_conv1d_update", &lightops::causal_conv1d_update_cuda);
+    m.impl("causal_conv1d_verify", &lightops::causal_conv1d_verify_cuda);
     m.impl("causal_conv1d_prefill", &lightops::causal_conv1d_prefill_cuda);
     m.impl("kda_replayssm_verify", &lightops::kda_replayssm_verify_cuda);
 #endif

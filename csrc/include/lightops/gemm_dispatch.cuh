@@ -16,6 +16,7 @@ enum class LightGemmKind {
     Fp8GroupedMaskedSwapAB,
     Fp8GroupedMaskedDecode,
     MoeFp8W2Combine,
+    Fp8BlockPrefillExact,
 };
 
 }  // namespace lightops

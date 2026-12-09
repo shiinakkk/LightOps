@@ -226,6 +226,104 @@ __global__ void causal_conv1d_update_k4_kernel(
     out[b * D + d] = __float2bfloat16_rn(acc);
 }
 
+// ============================================================================
+// 2b. Native CUDA Fused S-Step Causal Conv1D Verify (width = 4)
+//     Replaces S*(causal_conv1d_update + index_select + copy) with ONE kernel!
+//     - x:               [B * S, D] or [B, S, D] bfloat16
+//     - conv_state:      [num_slots, D, state_w] bfloat16 (updated to step S-1)
+//     - step_conv_state: optional [B, S, D, state_w] bfloat16 (per-step snapshots)
+//     - weight:          [D, 4] bfloat16
+//     - cache_indices:   [B] int32
+//     - out:             [B * S, D] or [B, S, D] bfloat16
+// ============================================================================
+template <bool APPLY_SILU>
+__global__ void causal_conv1d_verify_k4_kernel(
+    const __nv_bfloat16* __restrict__ x,               // [B, S, D]
+    __nv_bfloat16* __restrict__ conv_state,            // [num_slots, D, state_w]
+    const __nv_bfloat16* __restrict__ weight,          // [D, 4]
+    const __nv_bfloat16* __restrict__ bias,            // optional [D]
+    const int32_t* __restrict__ cache_indices,         // [B]
+    __nv_bfloat16* __restrict__ step_conv_state,       // optional [B, S, D, state_w]
+    __nv_bfloat16* __restrict__ out,                   // [B, S, D]
+    int64_t B,
+    int64_t S,
+    int64_t D,
+    int64_t state_w,
+    int64_t step_b_stride
+) {
+    const int64_t d = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t b = blockIdx.y;
+    if (d >= D || b >= B) return;
+
+    const int32_t slot = cache_indices[b];
+    if (slot < 0) return;
+
+    const __nv_bfloat16* w = weight + d * 4;
+    const float w0 = __bfloat162float(w[0]);
+    const float w1 = __bfloat162float(w[1]);
+    const float w2 = __bfloat162float(w[2]);
+    const float w3 = __bfloat162float(w[3]);
+    const float bval = (bias != nullptr) ? __bfloat162float(bias[d]) : 0.0f;
+
+    __nv_bfloat16* st = conv_state + (static_cast<int64_t>(slot) * D + d) * state_w;
+    const int off = (state_w == 4) ? 1 : 0;
+    __nv_bfloat16 s0_b = st[off + 0];
+    __nv_bfloat16 s1_b = st[off + 1];
+    __nv_bfloat16 s2_b = st[off + 2];
+    float s0 = __bfloat162float(s0_b);
+    float s1 = __bfloat162float(s1_b);
+    float s2 = __bfloat162float(s2_b);
+
+    __nv_bfloat16 last0 = s0_b, last1 = s1_b, last2 = s2_b, last3 = s2_b;
+
+    for (int64_t t = 0; t < S; ++t) {
+        const int64_t idx = (b * S + t) * D + d;
+        const __nv_bfloat16 x_b = x[idx];
+        const float x_cur = __bfloat162float(x_b);
+
+        float acc = s0 * w0 + s1 * w1 + s2 * w2 + x_cur * w3 + bval;
+        if constexpr (APPLY_SILU) {
+            acc = silu_f32(acc);
+        }
+        out[idx] = __float2bfloat16_rn(acc);
+
+        if (step_conv_state != nullptr) {
+            __nv_bfloat16* step_st = step_conv_state + b * step_b_stride + ((t * D + d) * state_w);
+            if (state_w == 4) {
+                step_st[0] = s0_b;
+                step_st[1] = s1_b;
+                step_st[2] = s2_b;
+                step_st[3] = x_b;
+            } else {
+                step_st[0] = s1_b;
+                step_st[1] = s2_b;
+                step_st[2] = x_b;
+            }
+        }
+
+        last0 = s0_b;
+        last1 = s1_b;
+        last2 = s2_b;
+        last3 = x_b;
+
+        s0_b = s1_b; s1_b = s2_b; s2_b = x_b;
+        s0 = s1; s1 = s2; s2 = x_cur;
+    }
+
+    if (S > 0) {
+        if (state_w == 4) {
+            st[0] = last0;
+            st[1] = last1;
+            st[2] = last2;
+            st[3] = last3;
+        } else {
+            st[0] = last1;
+            st[1] = last2;
+            st[2] = last3;
+        }
+    }
+}
+
 }  // namespace
 
 void kda_recurrent_decode_cuda(
@@ -363,6 +461,80 @@ void causal_conv1d_update_cuda(
             cache_indices.data_ptr<int32_t>(),
             reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
             B, D, state_w
+        );
+    }
+    LIGHTOPS_CUDA_CHECK(cudaGetLastError());
+}
+
+void causal_conv1d_verify_cuda(
+    const torch::Tensor& x,
+    torch::Tensor& conv_state,
+    const torch::Tensor& weight,
+    c10::optional<torch::Tensor> bias,
+    const torch::Tensor& cache_indices,
+    c10::optional<torch::Tensor> step_conv_state,
+    torch::Tensor& out,
+    bool apply_silu
+) {
+    LIGHTOPS_CHECK_INPUT(x);
+    LIGHTOPS_CHECK_INPUT(conv_state);
+    LIGHTOPS_CHECK_INPUT(weight);
+    LIGHTOPS_CHECK_INPUT(cache_indices);
+    LIGHTOPS_CHECK_INPUT(out);
+
+    const int64_t B = cache_indices.size(0);
+    const int64_t D = x.size(-1);
+    const int64_t total_rows = x.numel() / std::max<int64_t>(1, D);
+    const int64_t S = (B > 0) ? (total_rows / B) : 0;
+    const int64_t state_w = conv_state.size(2);
+    TORCH_CHECK(weight.size(1) == 4 && (state_w == 3 || state_w == 4),
+                "causal_conv1d_verify_cuda supports kernel width=4 and state_w in {3, 4}");
+    TORCH_CHECK(total_rows == B * S, "causal_conv1d_verify_cuda: x rows must be divisible by B");
+    if (B == 0 || S == 0) return;
+
+    const __nv_bfloat16* bias_ptr = nullptr;
+    if (bias.has_value()) {
+        LIGHTOPS_CHECK_INPUT(*bias);
+        bias_ptr = reinterpret_cast<const __nv_bfloat16*>(bias->data_ptr<at::BFloat16>());
+    }
+    __nv_bfloat16* step_ptr = nullptr;
+    int64_t step_b_stride = S * D * state_w;
+    if (step_conv_state.has_value()) {
+        TORCH_CHECK(step_conv_state->is_cuda() && step_conv_state->dim() == 4,
+                    "step_conv_state must be a 4D CUDA tensor [B, S, D, state_w]");
+        TORCH_CHECK(step_conv_state->stride(1) == D * state_w &&
+                    step_conv_state->stride(2) == state_w &&
+                    step_conv_state->stride(3) == 1,
+                    "step_conv_state inner dims [S, D, state_w] must be contiguous");
+        step_b_stride = step_conv_state->stride(0);
+        step_ptr = reinterpret_cast<__nv_bfloat16*>(step_conv_state->data_ptr<at::BFloat16>());
+    }
+
+    dim3 block(256);
+    dim3 grid(static_cast<unsigned int>((D + 255) / 256), static_cast<unsigned int>(B));
+    auto stream = get_current_cuda_stream();
+
+    if (apply_silu) {
+        causal_conv1d_verify_k4_kernel<true><<<grid, block, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
+            reinterpret_cast<__nv_bfloat16*>(conv_state.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr<at::BFloat16>()),
+            bias_ptr,
+            cache_indices.data_ptr<int32_t>(),
+            step_ptr,
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+            B, S, D, state_w, step_b_stride
+        );
+    } else {
+        causal_conv1d_verify_k4_kernel<false><<<grid, block, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
+            reinterpret_cast<__nv_bfloat16*>(conv_state.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr<at::BFloat16>()),
+            bias_ptr,
+            cache_indices.data_ptr<int32_t>(),
+            step_ptr,
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+            B, S, D, state_w, step_b_stride
         );
     }
     LIGHTOPS_CUDA_CHECK(cudaGetLastError());

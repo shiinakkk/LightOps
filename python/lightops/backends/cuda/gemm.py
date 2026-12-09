@@ -79,14 +79,13 @@ def fp8_block_gemm_cuda(
         torch.ops._lightops_C.fp8_block_gemm_decode(a, a_scale, b, b_scale, out)
         return out
 
-    # Exact FP32 block-scaled prefill path: Blackwell tcgen05 UE8M0 hardware scaling rounds
-    # arbitrary FP32 checkpoint scales to powers of 2, so route FP32 scales to exact Triton
-    # block-scaled FP8 TensorCore GEMM unless pre-packed int32 UE8M0 scales are provided.
+    # Exact FP32 block-scaled prefill path: pure CUDA Blackwell tcgen05 TensorCore GEMM
+    # (exact FP32 per-K-block promotion, zero UE8M0 rounding, zero Triton JIT).
     if a_scale.dtype == torch.float32 and b_scale.dtype == torch.float32:
-        from lightops.backends.triton.gemm import _HAS_TRITON, fp8_block_gemm_triton
-
-        if _HAS_TRITON:
-            return fp8_block_gemm_triton(a, a_scale, b, b_scale, out=out)
+        torch.ops._lightops_C.fp8_block_gemm_fp32scale_sm100(
+            a.contiguous(), a_scale.contiguous(), b.contiguous(), b_scale.contiguous(), out
+        )
+        return out
 
     # Blackwell tcgen05 hardware block-scaled 1D1D path (accepts pre-packed int32 UE8M0 or packs on the fly)
     k_sf = (k // 128 + 3) // 4
@@ -134,13 +133,18 @@ def fp8_grouped_gemm_contiguous_cuda(
     if m_total == 0:
         return out
 
-    # Exact FP32 block-scaled GroupedContiguous FP8 path (avoids UE8M0 power-of-2 truncation
-    # on arbitrary FP32 checkpoint scales when pre-packed int32 UE8M0 scales are not supplied).
+    # Exact FP32 block-scaled GroupedContiguous path: pure CUDA Blackwell tcgen05 TensorCore GEMM
+    # (zero UE8M0 rounding, zero Triton JIT).
     if a_scale.dtype == torch.float32 and b_scale.dtype == torch.float32:
-        from lightops.backends.triton.gemm import _HAS_TRITON, fp8_grouped_gemm_contiguous_triton
-
-        if _HAS_TRITON:
-            return fp8_grouped_gemm_contiguous_triton(a, a_scale, b, b_scale, m_indices, out=out)
+        torch.ops._lightops_C.fp8_grouped_gemm_contiguous_fp32scale_sm100(
+            a.contiguous(),
+            a_scale.contiguous(),
+            b.contiguous(),
+            b_scale.contiguous(),
+            m_indices.contiguous(),
+            out,
+        )
+        return out
 
     k_sf = (k // 128 + 3) // 4
     if a_scale.dtype == torch.int32:
