@@ -384,7 +384,7 @@ def mhc4_post_pre_norm_fp8_quant_triton(
     backend="triton",
     arches=("sm103", "sm100", "sm90"),
     dtypes=("bf16", "fp16"),
-    phases=("prefill", "decode"),
+    phases=("prefill", "decode", "verify"),
     priority=60,
     graph_safe=True,
     source="LightOps Triton rewrite reusing primitives.triton.fp8_quant (inspired by sgl-kernel)",

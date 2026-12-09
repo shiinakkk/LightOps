@@ -18,6 +18,7 @@ from torch.utils.cpp_extension import load
 
 MODULE_SOURCES: dict[str, list[str]] = {
     "norm_residual": [
+        "csrc/kernels/norm_residual/rms_norm.cu",
         "csrc/kernels/norm_residual/silu_and_mul_fp8_quant.cu",
         "csrc/kernels/norm_residual/mhc4.cu",
     ],
@@ -28,13 +29,25 @@ MODULE_SOURCES: dict[str, list[str]] = {
     ],
     "kda": [
         "csrc/kernels/kda/kda_decode.cu",
+        "csrc/kernels/kda/kda_prefill_verify.cu",
     ],
     "dsa": [
         "csrc/kernels/dsa/dsa_ops.cu",
+        "csrc/kernels/dsa/dsa_rope_kv.cu",
         "csrc/kernels/dsa/dsa_sparse_mla_prefill_sm100.cu",
     ],
     "moe": [
         "csrc/kernels/moe/moe_topk_route.cu",
+        "csrc/kernels/moe/moe_masked_ops.cu",
+    ],
+    "spec": [
+        "csrc/kernels/spec/spec_ops.cu",
+    ],
+    "comm": [
+        "csrc/kernels/comm/comm_ops.cu",
+    ],
+    "memory": [
+        "csrc/kernels/memory/hicache_dma.cu",
     ],
 }
 

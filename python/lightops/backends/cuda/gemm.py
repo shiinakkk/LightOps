@@ -74,8 +74,8 @@ def fp8_block_gemm_cuda(
     if m == 0:
         return out
 
-    # Ultra-low-latency decode path (exact FP32 scales, beats DeepGEMM at M=1)
-    if m <= 2 and a_scale.dtype == torch.float32 and b_scale.dtype == torch.float32:
+    # Ultra-low-latency decode & MTP-verify path (exact FP32 scales, M_TILE=1/4/8, zero Triton JIT)
+    if m <= 8 and a_scale.dtype == torch.float32 and b_scale.dtype == torch.float32:
         torch.ops._lightops_C.fp8_block_gemm_decode(a, a_scale, b, b_scale, out)
         return out
 

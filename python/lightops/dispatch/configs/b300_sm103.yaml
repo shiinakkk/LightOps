@@ -44,7 +44,7 @@ ops:
     fallback: triton
 
   causal_conv1d_update:
-    decode: cuda
+    default: cuda
     fallback: triton
 
   dsa_indexer_topk:
@@ -56,8 +56,8 @@ ops:
     fallback: triton
 
   dsa_sparse_mla_decode:
-    decode: triton
-    fallback: cuda
+    default: cuda
+    fallback: triton
 
   fp8_block_gemm:
     default: cuda
@@ -66,7 +66,7 @@ ops:
     prefill: cuda
 
   fp8_grouped_gemm_masked:
-    decode: cuda
+    default: cuda
 
   moe_topk_route:
     default: cuda
@@ -116,5 +116,5 @@ ops:
     fallback: triton
 
   sample_tokens:
-    decode: cuda
+    default: cuda
     fallback: triton
